@@ -583,6 +583,15 @@ struct EidolonSession {
     // Инструменты асинхронного I/O
     scoped_refptr<net::IOBufferWithSize> read_buf_;
 
+    // TCP Go->socket: запись «в полёте». DrainableIOBuffer, чтобы при ЧАСТИЧНОЙ
+    // tcp_socket->Write (net::Socket::Write вправе принять меньше байт, чем
+    // запрошено) дописать остаток, а не потерять его. Потеря хвоста ПЕРВОГО рекорда
+    // рассинхронивала smux/AEAD-кадрирование под туннелем, и сервер переставал
+    // отвечать («первый рекорд ушёл — дальше тишина»). QUIC-путь другой (стрим
+    // буферизует запись целиком, rv — статус, не число байт), поэтому только TCP/TLS.
+    // Член класса — чтобы буфер пережил асинхронную запись.
+    scoped_refptr<net::DrainableIOBuffer> socket_write_buf_;
+
 #if BUILDFLAG(IS_POSIX)
     std::unique_ptr<base::FileDescriptorWatcher::Controller> fd_read_controller_;
     std::unique_ptr<base::FileDescriptorWatcher::Controller> fd_write_controller_;
@@ -735,8 +744,6 @@ struct EidolonSession {
         }
 
         if (bytes_read > 0) {
-            auto write_buf = base::MakeRefCounted<net::StringIOBuffer>(
-                    std::string(reinterpret_cast<char*>(temp_buf.data()), bytes_read));
             socket_write_pending_ = true;
 
 #if BUILDFLAG(IS_POSIX)
@@ -747,13 +754,23 @@ struct EidolonSession {
             int rv = 0;
             if (is_quic_) {
                 LOG(INFO) << "EIDOLON_DIAG: client QUIC pump -> WriteStreamData bytes=" << bytes_read;
+                // QUIC-стрим буферизует запись целиком; остаток дописывать не нужно
+                // (rv — статус, не число байт). Локальный буфер здесь достаточен.
+                auto write_buf = base::MakeRefCounted<net::StringIOBuffer>(
+                        std::string(reinterpret_cast<char*>(temp_buf.data()), bytes_read));
                 std::string_view data_sv(write_buf->data(), bytes_read);
                 rv = quic_stream_handle->WriteStreamData(
                         data_sv, false,
                         base::BindOnce(&EidolonSession::OnSocketWriteComplete, base::Unretained(this)));
             } else {
+                // TCP/TLS: кладём чанк в DrainableIOBuffer-член; при частичной записи
+                // OnSocketWriteComplete дописывает BytesRemaining(), а не теряет хвост.
+                auto data_buf = base::MakeRefCounted<net::StringIOBuffer>(
+                        std::string(reinterpret_cast<char*>(temp_buf.data()), bytes_read));
+                socket_write_buf_ = base::MakeRefCounted<net::DrainableIOBuffer>(
+                        std::move(data_buf), static_cast<size_t>(bytes_read));
                 rv = tcp_socket->Write(
-                        write_buf.get(), bytes_read,
+                        socket_write_buf_.get(), socket_write_buf_->BytesRemaining(),
                         base::BindOnce(&EidolonSession::OnSocketWriteComplete, base::Unretained(this)),
                         TRAFFIC_ANNOTATION_FOR_TESTS);
             }
@@ -766,7 +783,6 @@ struct EidolonSession {
 
     void OnSocketWriteComplete(int rv) {
         if (is_closed_) return;
-        socket_write_pending_ = false;
 
         if (is_quic_) LOG(INFO) << "EIDOLON_DIAG: client QUIC pump write complete rv=" << rv;
 
@@ -774,6 +790,24 @@ struct EidolonSession {
             Close(); // Ошибка записи в сеть
             return;
         }
+
+        // TCP/TLS: rv — число реально записанных байт (может быть < запрошенного).
+        // Дописываем остаток ПРЕЖДЕ чем снова читать из FD; socket_write_pending_
+        // держим true, чтобы OnFdReadable не влез с новым чанком посреди дренажа.
+        if (!is_quic_ && socket_write_buf_) {
+            socket_write_buf_->DidConsume(rv);
+            if (socket_write_buf_->BytesRemaining() > 0) {
+                int wr = tcp_socket->Write(
+                        socket_write_buf_.get(), socket_write_buf_->BytesRemaining(),
+                        base::BindOnce(&EidolonSession::OnSocketWriteComplete, base::Unretained(this)),
+                        TRAFFIC_ANNOTATION_FOR_TESTS);
+                if (wr != net::ERR_IO_PENDING) OnSocketWriteComplete(wr);
+                return;  // ещё не весь чанк ушёл — FD не возобновляем
+            }
+            socket_write_buf_ = nullptr;  // чанк дописан полностью
+        }
+
+        socket_write_pending_ = false;
 #if BUILDFLAG(IS_POSIX)
         // Возобновляем прослушивание FD после того как буфер сети освободился
         if (!fd_read_controller_) {
