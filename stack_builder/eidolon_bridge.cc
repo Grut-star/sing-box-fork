@@ -564,6 +564,10 @@ struct EidolonSession {
     std::unique_ptr<moqt::MoqtKnownTrackPublisher> moqt_known_publisher_;  // отдаётся сессии как publisher()
     std::shared_ptr<moqt::MoqtTrackPublisher> moqt_local_pub_;             // наш продюсер (владение)
     raw_ptr<EidolonTrackPublisher> moqt_local_pub_raw_ = nullptr;          // типизированный доступ (не владеет)
+    // Несущая QUIC-сессия клиента (владеет wt_client_, мы — НЕ владеем). Нужна для
+    // принудительного флаша после публикации upstream-объекта: без него пакет ждёт
+    // следующего ВХОДЯЩЕГО пакета (серверный keep-alive ~10с) — см. PublishUpstreamBytes.
+    quic::QuicConnection* client_moqt_conn_ = nullptr;
     std::unique_ptr<moqt::SubscribeVisitor> moqt_sub_visitor_;             // нисходящий потребитель -> FD
     bool moqt_upstream_paused_ = false;                                    // backpressure FD-ридера
 
@@ -1052,6 +1056,7 @@ struct EidolonSession {
         // порядке, что и раньше (сессия первой — она держит сырые указатели на
         // data-plane и на webtransport::Session*, владеемый wt_client_).
         moqt_local_pub_raw_ = nullptr;
+        client_moqt_conn_ = nullptr;  // conn доживает в wt_client_ до deferred_teardown; гасим раньше использования
         moqt_dgram_pub_raw_ = nullptr;
         auto deferred_teardown = base::BindOnce(
                 [](std::unique_ptr<moqt::MoqtSession> moqt_session,
@@ -1464,7 +1469,20 @@ private:
 // Out-of-line методы EidolonSession, которым нужен полный тип EidolonTrackPublisher.
 void EidolonSession::PublishUpstreamBytes(std::string_view data) {
     if (!moqt_local_pub_raw_) return;
-    moqt_local_pub_raw_->AddBytes(data);
+    // КЛИЕНТСКИЙ ФЛАШ (throttle-фикс 2026-12-28, парный к серверному GSO-флашу).
+    // AddBytes синхронно уведомляет MoqtSession (OnNewObjectAvailable → запись объекта
+    // в WT-стрим → SendStreamData), но БЕЗ активного ScopedPacketFlusher кадр лишь
+    // оседает в пакет-генераторе: реальная отправка ждёт следующего ВХОДЯЩЕГО пакета
+    // (конец ProcessUdpPacket делает flush). В простое единственный входящий — серверный
+    // keep-alive (~10с), поэтому upstream уходил раз в ~10с, и сервер ГОЛОДАЛ на carrier-
+    // read (подтверждено инструментированием: carrier READ waited=10s/5s). Flusher здесь
+    // проталкивает пакет немедленно — событийно, на g_io_thread (тот же поток, что и conn).
+    if (client_moqt_conn_) {
+        quic::QuicConnection::ScopedPacketFlusher flusher(client_moqt_conn_);
+        moqt_local_pub_raw_->AddBytes(data);
+    } else {
+        moqt_local_pub_raw_->AddBytes(data);
+    }
 #if BUILDFLAG(IS_POSIX)
     if (moqt_local_pub_raw_->BytesInWindow() > kMoqtUpstreamHighWatermark) {
         fd_read_controller_.reset();   // backpressure: пауза чтения FD
@@ -1738,6 +1756,8 @@ public:
                 auto* wt0 = static_cast<quic::WebTransportHttp3*>(sess->wt_client_->session());
                 quic::QuicSpdySession* qs0 = wt0->eidolon_quic_session();
                 if (qs0 && qs0->connection()) {
+                    // Сохраняем несущую для флаша upstream (см. PublishUpstreamBytes).
+                    sess->client_moqt_conn_ = qs0->connection();
                     qs0->connection()->set_keep_alive_ping_timeout(
                             quic::QuicTime::Delta::FromMilliseconds(kEidolonKeepAliveActiveMs));
                     LOG(INFO) << "EIDOLON_DIAG: P5.1 initial keep-alive armed ("
