@@ -1482,6 +1482,11 @@ public:
     }
     const net::QuicSessionAliasKey& GetKey() override { return session_alias_key_; }
     const net::NetLogWithSource& GetNetLog() override { return net_log_; }
+    // chromium-159: QuicSessionAttempt::Delegate gained a new pure virtual
+    // (quic_session_attempt.h:66) for post-handshake IP-pooling across concurrent
+    // attempts to other resolved IPs. We dial a single pinned IP (MAP sni->ip, no
+    // pooling), so return empty: pooling stays disabled, which is exactly our intent.
+    std::vector<net::IPEndPoint> GetResolvedIpEndpoints() const override { return {}; }
 
 private:
     QUICDialHelper(EidolonSession* sess, const std::string& ip, const std::string& sni, uint16_t port, const std::vector<uint8_t>& token, base::WaitableEvent* event)
@@ -1942,7 +1947,8 @@ public:
         net::WebTransportParameters params;
         params.enable_web_transport_http3 = true;
         // MoQT согласует WebTransport-subprotocol = строка версии MoQT. Клиент ОБЯЗАН
-        // предложить kDefaultMoqtVersion (draft16) в application_protocols, иначе WT
+        // предложить kDefaultMoqtVersion (draft18 в chromium-159; был draft16) в
+        // application_protocols, иначе WT
         // согласует пустой subprotocol и клиентская MoqtSession рвёт сессию в
         // OnSessionReady: GetNegotiatedSubprotocol() != parameters_.version ->
         // "MOQT peer chose wrong subprotocol" (quiche moqt_session.cc:125-131).

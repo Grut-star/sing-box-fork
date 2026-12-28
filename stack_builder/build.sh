@@ -81,8 +81,17 @@ if [ "$IS_ANDROID" = "true" ]; then
   fi
 else
   echo "=> Configuring for Desktop (Native mode)"
+  # Full official build (same release level as the Android branch). Desktop
+  # previously inherited is_official_build=false from the base flags, which makes
+  # is_debug default to true (BUILDCONFIG.gn: is_debug = !is_official_build) -> a
+  # DEBUG build: DCHECKs on (e.g. quic_ping_manager.h !alarm_.IsSet() aborted the
+  # MoQT dial on linux-x64), unoptimized. is_official_build=true forces is_debug
+  # off and gives the official optimization level. The testonly QUIC/MoQT server
+  # deps still link fine (testonly is a GN dep-gate, orthogonal to debug/release;
+  # Android already builds this same testonly target as official).
   flags="$flags"'
     is_cronet_build=false
+    is_official_build=true
     use_platform_icu_alternatives=false'
 fi
 
