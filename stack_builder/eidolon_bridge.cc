@@ -763,6 +763,7 @@ struct EidolonSession {
                         data_sv, false,
                         base::BindOnce(&EidolonSession::OnSocketWriteComplete, base::Unretained(this)));
             } else {
+                LOG(INFO) << "EIDOLON_DIAG: client TCP pump -> socket Write bytes=" << bytes_read;
                 // TCP/TLS: кладём чанк в DrainableIOBuffer-член; при частичной записи
                 // OnSocketWriteComplete дописывает BytesRemaining(), а не теряет хвост.
                 auto data_buf = base::MakeRefCounted<net::StringIOBuffer>(
@@ -796,6 +797,8 @@ struct EidolonSession {
         // держим true, чтобы OnFdReadable не влез с новым чанком посреди дренажа.
         if (!is_quic_ && socket_write_buf_) {
             socket_write_buf_->DidConsume(rv);
+            LOG(INFO) << "EIDOLON_DIAG: client TCP write complete rv=" << rv
+                      << " remaining=" << socket_write_buf_->BytesRemaining();
             if (socket_write_buf_->BytesRemaining() > 0) {
                 int wr = tcp_socket->Write(
                         socket_write_buf_.get(), socket_write_buf_->BytesRemaining(),
@@ -2156,6 +2159,12 @@ private:
 // будим RunEventLoopOnce, чтобы задача исполнилась без ожидания таймаута (50 мс).
 static quic::QuicEventLoop* g_quic_event_loop = nullptr;
 
+// Серверный GSO batch-writer (владеет им dispatcher_ в EidolonMoqtListenHelper).
+// Нужен для принудительного Flush() сразу после публикации downstream-объекта на
+// g_quic_thread — иначе пакет копится в GSO-буфере до следующего flush (который в
+// простое запускается только обработкой входящего пакета → отдача раз в ~10с).
+static quic::QuicGsoBatchWriter* g_server_gso_writer = nullptr;
+
 static void WakeQuicLoop() {
     if (g_quic_event_loop && g_quic_event_loop->SupportsWakeUp()) {
         g_quic_event_loop->WakeUp();
@@ -2713,6 +2722,14 @@ private:
         g_quic_thread->task_runner()->PostTask(
                 FROM_HERE, base::BindOnce([](scoped_refptr<EidolonMoqtFlow> self, std::string d) {
                     if (self->down_pub_) self->down_pub_->AddBytes(d);
+                    // ПРОПИХ downstream СРАЗУ (throttle-фикс 2026-12-28): AddBytes синхронно
+                    // уведомляет MoqtSession (OnNewObjectAvailable → запись объекта в стрим →
+                    // пакет в GSO-буфер). Без явного Flush пакет висит в GSO до следующего
+                    // flush, а тот в простое запускается лишь обработкой входящего → отдача
+                    // раз в ~10с (по keep-alive клиента). Flush здесь, на g_quic_thread (тот же
+                    // поток, что и writer), выталкивает пакет немедленно — событийно, без
+                    // ожидания тика PumpOnce. Flush() на пустом батче — дешёвый no-op.
+                    if (g_server_gso_writer) g_server_gso_writer->Flush();
                     // Backpressure: если окно "d" переполнено (медленный клиент) — не читаем
                     // cb_port дальше; ResumeDownstream возобновит после слива ниже low-watermark.
                     if (self->down_pub_ && self->down_pub_->BytesInWindow() > kMoqtUpstreamHighWatermark) {
@@ -3506,7 +3523,9 @@ private:
         // линкует, и в нём лежит quic_syscall_wrapper (единственная внешняя зависимость
         // группы). Ядро сервера GSO поддерживает (5.15, UDP_SEGMENT OK). Откат =
         // io_->InitializeWriter();
-        dispatcher_->InitializeWithWriter(new quic::QuicGsoBatchWriter(*fd_));
+        auto* gso_writer = new quic::QuicGsoBatchWriter(*fd_);
+        g_server_gso_writer = gso_writer;  // НЕ владеем: InitializeWithWriter передаёт владение dispatcher_
+        dispatcher_->InitializeWithWriter(gso_writer);
         LOG(INFO) << "EIDOLON_DIAG: MoQT server GSO batch-writer initialized (A1)";
         LOG(INFO) << "EIDOLON_DIAG: MoQT server listening on " << host_ << ":" << port_;
         g_quic_event_loop = event_loop_.get();
@@ -3516,6 +3535,14 @@ private:
     void PumpOnce() {
         if (!event_loop_) return;
         event_loop_->RunEventLoopOnce(quic::QuicTime::Delta::FromMilliseconds(50));
+        // GSO batch-writer КОПИТ исходящие пакеты и проталкивает их лишь при Flush().
+        // Основной (событийный) Flush стоит в downstream-пути сразу после AddBytes на
+        // g_quic_thread — он выталкивает данные без задержки. Этот Flush здесь — СТРАХОВКА
+        // для пакетов, рождённых ВНУТРИ RunEventLoopOnce мимо того пути: ACK'и, отложенная
+        // запись через OnCanWrite, keep-alive. Без него они копились бы в GSO-буфере до
+        // следующего входящего. Flush после каждого прогона петли = "flush после write-
+        // бандла", что и требует batch-writer. Flush() на пустом батче — дешёвый no-op.
+        if (g_server_gso_writer) g_server_gso_writer->Flush();
         g_quic_thread->task_runner()->PostTask(
                 FROM_HERE, base::BindOnce(&EidolonMoqtListenHelper::PumpOnce, base::Unretained(this)));
     }
