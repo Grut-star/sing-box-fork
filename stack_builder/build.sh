@@ -81,25 +81,30 @@ if [ "$IS_ANDROID" = "true" ]; then
   fi
 else
   echo "=> Configuring for Desktop (Native mode)"
-  # Release build with DCHECKs OFF, but deliberately NOT is_official_build:
-  #  1) BUILDCONFIG.gn: is_debug = !is_official_build, so the base
-  #     is_official_build=false made desktop default to is_debug=true -> a DEBUG,
-  #     component build, unoptimized.
-  #  2) dcheck_always_on.gni: dcheck_always_on = build_with_chromium &&
-  #     !is_official_build, so a NON-official build keeps DCHECKs ON even in
-  #     release -> quic_ping_manager.h !alarm_.IsSet() still aborts the MoQT dial.
-  # is_official_build=true turns DCHECKs off but reconfigures the whole-tree GN
-  # graph into an official config that asserts on chrome/ targets we don't build
-  # (enable_service_discovery at //chrome/browser/local_discovery -> GN gen fails).
-  # So: non-official release (is_debug=false) + explicit dcheck_always_on=false.
-  # Optimized, DCHECKs off (fixes the crash), is_component_build=false (static,
-  # self-contained libeidolon.so), and the GN target graph stays the known-good
-  # non-official one. testonly QUIC/MoQT server deps still link (GN dep-gate,
-  # orthogonal to debug/release).
+  # Release with DCHECKs OFF, non-official. Three desktop-only overrides:
+  #  - is_debug=false: the base is_official_build=false makes is_debug default to
+  #    true (BUILDCONFIG.gn: is_debug = !is_official_build) -> a DEBUG, component,
+  #    unoptimized build. Force release.
+  #  - dcheck_always_on=false: dcheck_always_on.gni sets it true for ANY
+  #    non-official build (build_with_chromium && !is_official_build), so release
+  #    alone still kept DCHECKs ON and quic_ping_manager.h !alarm_.IsSet() aborted
+  #    the MoQT dial. Turn them off explicitly, WITHOUT is_official_build=true
+  #    (official reconfigures the whole-tree GN graph into a config we don't want).
+  #  - enable_mdns=true: the base flags set enable_mdns=false, but in chromium 159
+  #    `gn gen` evaluates //chrome/tools/service_discovery_sniffer (now pulled into
+  #    gn_all), and //chrome/browser/local_discovery/BUILD.gn hard-asserts
+  #    enable_service_discovery (= enable_mdns, chrome/common/features.gni). We only
+  #    `ninja eidolon`, so NO chrome code is built, but gen must evaluate the graph
+  #    consistently -> re-enable mdns here. Desktop only; the Android/cronet graph
+  #    doesn't include that sniffer, so it keeps enable_mdns=false.
+  # Net: optimized, DCHECKs off (fixes the #1b crash), is_component_build=false
+  # (static self-contained libeidolon.so). testonly QUIC/MoQT server deps still
+  # link (GN dep-gate, orthogonal to debug/release).
   flags="$flags"'
     is_cronet_build=false
     is_debug=false
     dcheck_always_on=false
+    enable_mdns=true
     use_platform_icu_alternatives=false'
 fi
 
