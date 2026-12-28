@@ -81,17 +81,25 @@ if [ "$IS_ANDROID" = "true" ]; then
   fi
 else
   echo "=> Configuring for Desktop (Native mode)"
-  # Full official build (same release level as the Android branch). Desktop
-  # previously inherited is_official_build=false from the base flags, which makes
-  # is_debug default to true (BUILDCONFIG.gn: is_debug = !is_official_build) -> a
-  # DEBUG build: DCHECKs on (e.g. quic_ping_manager.h !alarm_.IsSet() aborted the
-  # MoQT dial on linux-x64), unoptimized. is_official_build=true forces is_debug
-  # off and gives the official optimization level. The testonly QUIC/MoQT server
-  # deps still link fine (testonly is a GN dep-gate, orthogonal to debug/release;
-  # Android already builds this same testonly target as official).
+  # Release build with DCHECKs OFF, but deliberately NOT is_official_build:
+  #  1) BUILDCONFIG.gn: is_debug = !is_official_build, so the base
+  #     is_official_build=false made desktop default to is_debug=true -> a DEBUG,
+  #     component build, unoptimized.
+  #  2) dcheck_always_on.gni: dcheck_always_on = build_with_chromium &&
+  #     !is_official_build, so a NON-official build keeps DCHECKs ON even in
+  #     release -> quic_ping_manager.h !alarm_.IsSet() still aborts the MoQT dial.
+  # is_official_build=true turns DCHECKs off but reconfigures the whole-tree GN
+  # graph into an official config that asserts on chrome/ targets we don't build
+  # (enable_service_discovery at //chrome/browser/local_discovery -> GN gen fails).
+  # So: non-official release (is_debug=false) + explicit dcheck_always_on=false.
+  # Optimized, DCHECKs off (fixes the crash), is_component_build=false (static,
+  # self-contained libeidolon.so), and the GN target graph stays the known-good
+  # non-official one. testonly QUIC/MoQT server deps still link (GN dep-gate,
+  # orthogonal to debug/release).
   flags="$flags"'
     is_cronet_build=false
-    is_official_build=true
+    is_debug=false
+    dcheck_always_on=false
     use_platform_icu_alternatives=false'
 fi
 
