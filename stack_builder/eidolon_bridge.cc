@@ -567,7 +567,7 @@ struct EidolonSession {
     // Несущая QUIC-сессия клиента (владеет wt_client_, мы — НЕ владеем). Нужна для
     // принудительного флаша после публикации upstream-объекта: без него пакет ждёт
     // следующего ВХОДЯЩЕГО пакета (серверный keep-alive ~10с) — см. PublishUpstreamBytes.
-    quic::QuicConnection* client_moqt_conn_ = nullptr;
+    raw_ptr<quic::QuicConnection> client_moqt_conn_ = nullptr;  // raw_ptr: это поле класса (плагин chromium-rawptr требует)
     std::unique_ptr<moqt::SubscribeVisitor> moqt_sub_visitor_;             // нисходящий потребитель -> FD
     bool moqt_upstream_paused_ = false;                                    // backpressure FD-ридера
 
