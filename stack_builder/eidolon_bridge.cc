@@ -37,6 +37,14 @@ typedef SSIZE_T ssize_t;
 #include <vector>
 #include <string>
 #include <atomic>
+#include <cstdlib>  // EIDOLON PERF: std::getenv for the log-level gate
+
+// EIDOLON PERF: per-object/per-packet trace logs are OFF by default to avoid
+// hot-path overhead (string formatting + journald I/O on every ~64KB object).
+// Re-enable with EIDOLON_LOG_LEVEL=2 (or =trace) or EIDOLON_TRACE=1 (set in
+// eidolon_init). One-time setup logs and errors stay unconditional.
+namespace { std::atomic<bool> g_eidolon_trace{false}; }
+#define EIDOLON_TRACE_LOG() LOG_IF(INFO, g_eidolon_trace.load(std::memory_order_relaxed))
 #include <algorithm>  // JA4: std::sort для sorted cipher/extension-списков
 #include <mutex>      // JA4: g_ja4_mu вокруг allow-set
 
@@ -734,8 +742,8 @@ struct EidolonSession {
 
         // MoQT: байты из Go-FD -> объекты нашего восходящего трека (без Chromium-сокета).
         if (is_moqt_) {
-            LOG(INFO) << "EIDOLON_DIAG: OnFdReadable(MoQT) bytes_read=" << bytes_read
-                      << " eagain=" << is_eagain;
+            EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: OnFdReadable(MoQT) bytes_read=" << bytes_read
+                                << " eagain=" << is_eagain;
             if (bytes_read > 0) {
                 PublishUpstreamBytes(std::string_view(reinterpret_cast<char*>(temp_buf.data()),
                                                       static_cast<size_t>(bytes_read)));
@@ -757,7 +765,7 @@ struct EidolonSession {
 
             int rv = 0;
             if (is_quic_) {
-                LOG(INFO) << "EIDOLON_DIAG: client QUIC pump -> WriteStreamData bytes=" << bytes_read;
+                EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: client QUIC pump -> WriteStreamData bytes=" << bytes_read;
                 // QUIC-стрим буферизует запись целиком; остаток дописывать не нужно
                 // (rv — статус, не число байт). Локальный буфер здесь достаточен.
                 auto write_buf = base::MakeRefCounted<net::StringIOBuffer>(
@@ -767,7 +775,7 @@ struct EidolonSession {
                         data_sv, false,
                         base::BindOnce(&EidolonSession::OnSocketWriteComplete, base::Unretained(this)));
             } else {
-                LOG(INFO) << "EIDOLON_DIAG: client TCP pump -> socket Write bytes=" << bytes_read;
+                EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: client TCP pump -> socket Write bytes=" << bytes_read;
                 // TCP/TLS: кладём чанк в DrainableIOBuffer-член; при частичной записи
                 // OnSocketWriteComplete дописывает BytesRemaining(), а не теряет хвост.
                 auto data_buf = base::MakeRefCounted<net::StringIOBuffer>(
@@ -789,7 +797,7 @@ struct EidolonSession {
     void OnSocketWriteComplete(int rv) {
         if (is_closed_) return;
 
-        if (is_quic_) LOG(INFO) << "EIDOLON_DIAG: client QUIC pump write complete rv=" << rv;
+        if (is_quic_) EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: client QUIC pump write complete rv=" << rv;
 
         if (rv < 0) {
             Close(); // Ошибка записи в сеть
@@ -855,7 +863,7 @@ struct EidolonSession {
         if (is_closed_) return;
         socket_read_pending_ = false;
 
-        if (is_quic_) LOG(INFO) << "EIDOLON_DIAG: client QUIC pump ReadBody rv=" << rv;
+        if (is_quic_) EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: client QUIC pump ReadBody rv=" << rv;
 
         if (rv > 0) {
             // Данные получены, ставим в очередь на запись в Go
@@ -1163,9 +1171,9 @@ public:
         window_.emplace(id, std::make_shared<moqt::CachedObject>(
                 md, quiche::QuicheMemSlice::Copy(data), /*fin_after_this=*/false));
         bytes_in_window_ += data.size();
-        LOG(INFO) << "EIDOLON_DIAG: TrackPublisher[" << track_.ToString() << "] AddBytes id="
-                  << id << " size=" << data.size() << " listeners=" << listeners_.size()
-                  << " window=" << bytes_in_window_;
+        EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: TrackPublisher[" << track_.ToString() << "] AddBytes id="
+                            << id << " size=" << data.size() << " listeners=" << listeners_.size()
+                            << " window=" << bytes_in_window_;
         for (moqt::MoqtObjectListener* l : listeners_) {
             l->OnNewObjectAvailable(loc, /*subgroup=*/0, moqt::kDefaultPublisherPriority);
         }
@@ -1191,9 +1199,9 @@ public:
     std::optional<moqt::PublishedObject> GetCachedObject(
             uint64_t group, std::optional<uint64_t> subgroup, uint64_t min_object,
             uint64_t offset) const override {
-        LOG(INFO) << "EIDOLON_DIAG: TrackPublisher[" << track_.ToString() << "] GetCachedObject group="
-                  << group << " min_object=" << min_object << " offset=" << offset
-                  << " window_objs=" << window_.size();
+        EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: TrackPublisher[" << track_.ToString() << "] GetCachedObject group="
+                            << group << " min_object=" << min_object << " offset=" << offset
+                            << " window_objs=" << window_.size();
         if (group != 0) return std::nullopt;
         auto it = window_.lower_bound(min_object);
         if (it == window_.end()) return std::nullopt;  // ещё не произведён — ждём OnNewObjectAvailable
@@ -1322,7 +1330,7 @@ public:
                           const moqt::PublishedObjectMetadata& /*metadata*/,
                           absl::string_view object, uint64_t /*offset*/) override {
         // Один subgroup -> фрагменты приходят по порядку; конкатенация = байтопоток.
-        LOG(INFO) << "EIDOLON_DIAG: client downstream OnObjectFragment size=" << object.size();
+        EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: client downstream OnObjectFragment size=" << object.size();
         sess_->EnqueueFdWrite(object);
     }
     void OnPublishDone(moqt::FullTrackName) override { sess_->Close("DOWNLINK_PUBLISH_DONE"); }
@@ -1455,7 +1463,7 @@ public:
     void OnCanAckObjects(moqt::MoqtObjectAckFunction) override {}
     void OnObjectFragment(const moqt::FullTrackName&, const moqt::PublishedObjectMetadata&,
                           absl::string_view object, uint64_t /*offset*/) override {
-        LOG(INFO) << "EIDOLON_DIAG: dgram OnObjectFragment size=" << object.size();
+        EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: dgram OnObjectFragment size=" << object.size();
         sess_->EnqueueDatagramWrite(object);  // один объект -> один кадр в Go-FD
     }
     void OnPublishDone(moqt::FullTrackName) override {}
@@ -1977,6 +1985,12 @@ public:
         // эффективности датаграм-lane/FEC (больше payload на кадр). На миграции делаем
         // ре-пробинг (см. EidolonCommitMigration).
         quic_context->params()->connection_options.push_back(quic::kMTUH);
+        // EIDOLON PERF: request BBRv2 on the carrier (kB2ON). For a DOWNLOAD the server
+        // is the sender and picks its CC from the options the CLIENT requests, so sending
+        // kB2ON here is what actually upgrades downstream CC (was implicit BBRv1); it also
+        // sets the client's own upload CC to BBRv2.
+        quic_context->params()->connection_options.push_back(quic::kB2ON);
+        quic_context->params()->client_connection_options.push_back(quic::kB2ON);
         // P5.1/P5.2 (Фаза 5) — idle-timeout несущей 120с (дефолт ~30с мал для Doze-
         // heartbeat до 50с). Сервер ставит столько же; эффективный idle = min(обе стороны).
         // Все keep-alive-интервалы (15/25/50с) держатся строго ниже.
@@ -2430,7 +2444,7 @@ void BidirectionalPump::PumpTCPToQUIC() {
 
 void BidirectionalPump::OnTCPRead(int rv) {
     // EIDOLON_DIAG: обратный путь Go -> cb_port -> QUIC. rv>0 = байты ответа ядра.
-    LOG(INFO) << "EIDOLON_DIAG: QUIC server OnTCPRead rv=" << rv
+    EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: QUIC server OnTCPRead rv=" << rv
               << (rv > 0 ? std::string() : (" (" + net::ErrorToString(rv) + ")"));
     if (rv <= 0) {
         tcp_socket_.reset();
@@ -2447,7 +2461,7 @@ void BidirectionalPump::OnTCPRead(int rv) {
                 LOG(INFO) << "EIDOLON_DIAG: QUIC server WriteOrBufferBody SKIPPED (stream gone) bytes=" << d.size();
                 return; // поток уже отвалился — читать дальше незачем
             }
-            LOG(INFO) << "EIDOLON_DIAG: QUIC server WriteOrBufferBody -> client bytes=" << d.size();
+            EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: QUIC server WriteOrBufferBody -> client bytes=" << d.size();
             self->quic_stream_->WriteOrBufferBody(d, false);
         }
         g_io_thread->task_runner()->PostTask(
@@ -2789,7 +2803,7 @@ public:
     void OnCanAckObjects(moqt::MoqtObjectAckFunction) override {}
     void OnObjectFragment(const moqt::FullTrackName&, const moqt::PublishedObjectMetadata&,
                           absl::string_view object, uint64_t) override {
-        LOG(INFO) << "EIDOLON_DIAG: MoQT server upstream OnObjectFragment size=" << object.size();
+        EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: MoQT server upstream OnObjectFragment size=" << object.size();
         flow_->OnUpstreamBytes(object);
     }
     void OnPublishDone(moqt::FullTrackName) override { flow_->OnUpstreamFin(); }
@@ -3481,6 +3495,17 @@ private:
                 quic::QuicTime::Delta::FromSeconds(kEidolonCarrierIdleTimeoutSec));
         LOG(INFO) << "EIDOLON_DIAG: P5.2 server idle-timeout set to "
                   << kEidolonCarrierIdleTimeoutSec << "s";
+        // EIDOLON PERF: carrier congestion control BBRv1->BBRv2 (kB2ON replaces the
+        // kTBBR+kB1AL that GenerateQuicConfig advertised) + wider flow-control windows.
+        // NB downloads are gated by the SENDER's CC (this server) and by the CLIENT's
+        // advertised recv window (already 6MB stream/15MB session in the net stack);
+        // these server-side windows mainly lift the UPLOAD direction. kB1AL was a
+        // BBRv1-specific MoQT workaround and does not carry to BBRv2 (watch for regressions).
+        config_.SetConnectionOptionsToSend(quic::QuicTagVector{quic::kB2ON});
+        config_.SetClientConnectionOptions(quic::QuicTagVector{quic::kB2ON});
+        config_.SetInitialStreamFlowControlWindowToSend(8u * 1024u * 1024u);
+        config_.SetInitialSessionFlowControlWindowToSend(24u * 1024u * 1024u);
+        LOG(INFO) << "EIDOLON_DIAG: PERF carrier CC=BBRv2(kB2ON) FC stream=8MB session=24MB";
 
         dispatcher_ = std::make_unique<quic::WebTransportOnlyDispatcher>(
                 &config_, crypto_config_.get(), version_manager_.get(),
@@ -4158,6 +4183,20 @@ EIDOLON_EXPORT void eidolon_init() {
             logging::InitLogging(log_settings);
             logging::SetMinLogLevel(logging::LOGGING_INFO);
             LOG(INFO) << "EIDOLON_DIAG: native logging initialized";
+            // EIDOLON PERF: log-level gate. EIDOLON_LOG_LEVEL: 0/quiet=WARNING+ only,
+            // 1/info=setup logs (default), 2/trace=also per-object trace. EIDOLON_TRACE=1
+            // forces trace. Keeps the hot path quiet in production.
+            if (const char* lvl = std::getenv("EIDOLON_LOG_LEVEL")) {
+                const std::string s(lvl);
+                if (s == "2" || s == "trace") {
+                    g_eidolon_trace.store(true);
+                } else if (s == "0" || s == "quiet") {
+                    logging::SetMinLogLevel(logging::LOGGING_WARNING);
+                }
+            }
+            if (const char* tr = std::getenv("EIDOLON_TRACE"); tr && tr[0] == '1') {
+                g_eidolon_trace.store(true);
+            }
         }
         g_exit_manager = new base::AtExitManager();
         base::ThreadPoolInstance::CreateAndStartWithDefaultParams("Eidolon_ThreadPool");
