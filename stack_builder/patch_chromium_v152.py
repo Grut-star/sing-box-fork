@@ -423,6 +423,33 @@ def main():
         r'  eidolon_ja4_quic_observe(client_hello);'
     )
 
+    # 16. PERF (2026-12-30): клиентский RECV-буфер несущей QUIC 1MB -> 8MB. На скачивании
+    #     клиент — ПРИЁМНИК; апстрим-дефолт 1MB (kQuicSocketReceiveBufferSize) переполнялся
+    #     при GSO-бёрстах сервера (cwnd до 2.9MB > 1MB буфера) -> дроп в ядре -> loss ->
+    #     BBRv2 тормозил. Применяется в dedicated_web_transport_http3_client.cc:911 и
+    #     quic_session_pool.cc (SetReceiveBufferSize). Ядро клипует до net.core.rmem_max
+    #     (на хостах поднят до 16MB). Гибкий regex: матчит любое числовое присваивание.
+    apply_patch(
+        'net/quic/quic_context.h',
+        r'kQuicSocketReceiveBufferSize = [0-9][0-9 *]*;[^\n]*',
+        r'kQuicSocketReceiveBufferSize = 8 * 1024 * 1024;  // [EIDOLON] 8MB recv buf (was 1MB)'
+    )
+
+    # 17. PERF (2026-12-30): включаем UDP receive-GRO на клиентской несущей. Диагностика
+    #     показала ROOT CAUSE = BBRv2 loss-cap, а остаточный потолок = ~11-12% loss на
+    #     приёме: клиентский поток не успевал осушать UDP-сокет на бёрстах (38619 отдельных
+    #     датаграмм на 50MB, без коалесценции). kQuicUseReadMultiple (recvmmsg) уже ВКЛ на
+    #     Linux; не хватало только UDP_GRO-соптиона (ConfigureGroSocketOption, udp_socket_posix.cc
+    #     гейтится features::kEnableUdpGro). Ядро коалесцирует back-to-back сегменты сервера
+    #     (он шлёт GSO-батчами) в суперпакеты -> меньше recv-операций -> быстрее слив ->
+    #     меньше дропов -> BBR рампит к bw-estimate (50-60MB/s, к TCP-линии 64). GRO-дефолт
+    #     апстрима DISABLED; флипаем в ENABLED для несущей туннеля.
+    apply_patch(
+        'net/base/features.cc',
+        r'BASE_FEATURE\(kEnableUdpGro, base::FEATURE_DISABLED_BY_DEFAULT\);',
+        r'BASE_FEATURE(kEnableUdpGro, base::FEATURE_ENABLED_BY_DEFAULT);  // [EIDOLON] receive-GRO'
+    )
+
 
 #     apply_patch(
 #         'third_party/abseil-cpp/absl/base/internal/spinlock_win32.inc',
