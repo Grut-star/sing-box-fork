@@ -44,6 +44,33 @@ typedef SSIZE_T ssize_t;
 // Re-enable with EIDOLON_LOG_LEVEL=2 (or =trace) or EIDOLON_TRACE=1 (set in
 // eidolon_init). One-time setup logs and errors stay unconditional.
 namespace { std::atomic<bool> g_eidolon_trace{false}; }
+
+// ===================================================================
+// EIDOLON PERF-DIAG build knobs (read ONCE in eidolon_init, before any
+// thread/connection starts; defaults reproduce current behavior so the
+// baseline is unchanged). Purpose: one build can A/B every throughput
+// hypothesis via env, without a rebuild — see EIDOLON_PERF_PREP.md §7.
+namespace {
+// EIDOLON_CC_TAGS: comma/space separated 4-char quiche connection-option
+// tags applied to BOTH client connection_options (what the server's
+// download CC is selected from) and the server QuicConfig. Unset =>
+// "B2ON,IW50" (current). QuicTag==uint32_t so this is a QuicTagVector.
+// Examples: "B2ON,IW50" | "B2ON,B2LO,IW50" | "TBBR,IW50" |
+//           "B2ON,BBQ2,BBHI,B2LO,IW50" | "B2ON,BBR5,BSAO,IW50" | "" (Cubic).
+std::vector<uint32_t> g_cc_tags;
+// EIDOLON_DIAG_STATS=1: log carrier BBR state (bw/cwnd/inflight/rtt/lost)
+// ~every 250 ms on the server download flow + pump cadence counters.
+std::atomic<bool> g_diag_stats{false};
+// EIDOLON_NO_FLUSH_PER_OBJECT=1: skip the per-downstream-object GSO Flush
+// (tests whether flush-per-256KB throttles send batching). The PumpOnce
+// safety Flush is unaffected.
+std::atomic<bool> g_no_flush_per_obj{false};
+// Pump-cadence counters (g_quic_thread MoQT PumpOnce). Cumulative; the
+// stats logger diffs consecutive samples. iters/sec ~= one-per-object
+// would mean the event loop itself serializes the send.
+std::atomic<uint64_t> g_pump_iters{0};
+std::atomic<uint64_t> g_pump_busy_us{0};  // cumulative time inside RunEventLoopOnce
+}  // namespace
 #define EIDOLON_TRACE_LOG() LOG_IF(INFO, g_eidolon_trace.load(std::memory_order_relaxed))
 #include <algorithm>  // JA4: std::sort для sorted cipher/extension-списков
 #include <mutex>      // JA4: g_ja4_mu вокруг allow-set
@@ -2032,16 +2059,16 @@ public:
         // эффективности датаграм-lane/FEC (больше payload на кадр). На миграции делаем
         // ре-пробинг (см. EidolonCommitMigration).
         quic_context->params()->connection_options.push_back(quic::kMTUH);
-        // EIDOLON PERF: request BBRv2 on the carrier (kB2ON). For a DOWNLOAD the server
-        // is the sender and picks its CC from the options the CLIENT requests, so sending
-        // kB2ON here is what actually upgrades downstream CC (was implicit BBRv1); it also
-        // sets the client's own upload CC to BBRv2.
-        quic_context->params()->connection_options.push_back(quic::kB2ON);
-        quic_context->params()->client_connection_options.push_back(quic::kB2ON);
-        // EIDOLON PERF: larger initial congestion window (ICWND 50 pkts vs default 10) for a
-        // faster STARTUP ramp. Client-requested → the SERVER applies it to the download send.
-        quic_context->params()->connection_options.push_back(quic::kIW50);
-        quic_context->params()->client_connection_options.push_back(quic::kIW50);
+        // EIDOLON PERF: carrier connection-option tags (CC algorithm, initial window,
+        // BBR knobs). For a DOWNLOAD the server is the sender and picks its CC from the
+        // options the CLIENT requests, so these connection_options are what actually drive
+        // the downstream CC. Default g_cc_tags = {kB2ON,kIW50} (BBRv2 + ICWND 50); override
+        // at runtime via EIDOLON_CC_TAGS for A/B without a rebuild (e.g. add B2LO to ignore
+        // the loss-driven cap, TBBR for BBRv1, BBQ2/BBHI for aggressive probe-up).
+        for (uint32_t t : g_cc_tags) {
+            quic_context->params()->connection_options.push_back(t);
+            quic_context->params()->client_connection_options.push_back(t);
+        }
         // P5.1/P5.2 (Фаза 5) — idle-timeout несущей 120с (дефолт ~30с мал для Doze-
         // heartbeat до 50с). Сервер ставит столько же; эффективный idle = min(обе стороны).
         // Все keep-alive-интервалы (15/25/50с) держатся строго ниже.
@@ -2713,6 +2740,14 @@ public:
                             FROM_HERE, base::BindOnce(&EidolonMoqtFlow::ConnectTCP,
                                                       base::RetainedRef(this), token, key, flow_id, rest));
                     if (on_preamble_parsed_) on_preamble_parsed_.Run();  // ранний коннект датаграм-cb_port
+                    // EIDOLON PERF-DIAG: begin carrier BBR-state sampling for this download
+                    // (g_quic_thread; stops itself when the session detaches).
+                    if (g_diag_stats.load(std::memory_order_relaxed)) {
+                        g_quic_thread->task_runner()->PostDelayedTask(
+                                FROM_HERE,
+                                base::BindOnce(&EidolonMoqtFlow::LogCarrierStats, base::RetainedRef(this)),
+                                base::Milliseconds(250));
+                    }
                 }
             }
             return;
@@ -2755,6 +2790,41 @@ private:
                     "eidolon-traffic-key", "", 32, &out);
         }
         return out;
+    }
+
+    // [g_quic_thread] EIDOLON PERF-DIAG: periodic carrier BBR-state during a download.
+    // Reads the carrier QUIC connection (same path as ExportKey) and logs the exact
+    // levers that determine send rate: bandwidth estimate, cwnd vs bytes-in-flight
+    // (fill ratio < 1 => sender app-limited / can't fill the window => send-path bound;
+    // fill ~1 with low bw+lost>0 => BBRv2 loss-cap; fill ~1, lost=0 => BBR under-measured),
+    // smoothed/min RTT, loss, ECN-CE, and the g_quic_thread pump cadence. Reposts every
+    // 250 ms while the session lives; stops when the flow detaches (session_==null).
+    void LogCarrierStats() {
+        if (!session_ || !session_->session()) return;  // detached -> stop
+        auto* wt = static_cast<quic::WebTransportHttp3*>(session_->session());
+        quic::QuicSpdySession* qs = wt->eidolon_quic_session();
+        quic::QuicConnection* conn = qs ? qs->connection() : nullptr;
+        if (conn) {
+            const quic::QuicConnectionStats& cs = conn->GetStats();
+            const quic::QuicSentPacketManager& spm = conn->sent_packet_manager();
+            const int64_t bw = spm.BandwidthEstimate().ToBytesPerSecond();
+            const uint64_t cwnd = static_cast<uint64_t>(spm.GetCongestionWindowInBytes());
+            const uint64_t infl = static_cast<uint64_t>(spm.GetBytesInFlight());
+            const quic::RttStats* rtt = spm.GetRttStats();
+            const int64_t srtt = rtt ? rtt->smoothed_rtt().ToMicroseconds() : 0;
+            const int64_t mrtt = rtt ? rtt->min_rtt().ToMicroseconds() : 0;
+            LOG(INFO) << "EIDOLON_DIAG: CARRIER[srv] bw=" << (bw > 0 ? bw : 0) << "B/s"
+                      << " cwnd=" << cwnd << " inflight=" << infl
+                      << " fill=" << (cwnd ? static_cast<double>(infl) / static_cast<double>(cwnd) : 0.0)
+                      << " srtt_us=" << srtt << " minrtt_us=" << mrtt
+                      << " lost=" << cs.packets_lost << " sent=" << cs.packets_sent
+                      << " ecnCE=" << cs.num_ecn_marks_received.ce
+                      << " pump_iters=" << g_pump_iters.load(std::memory_order_relaxed)
+                      << " pump_busy_us=" << g_pump_busy_us.load(std::memory_order_relaxed);
+        }
+        g_quic_thread->task_runner()->PostDelayedTask(
+                FROM_HERE, base::BindOnce(&EidolonMoqtFlow::LogCarrierStats, base::RetainedRef(this)),
+                base::Milliseconds(250));
     }
 
     // [g_io_thread]
@@ -2814,7 +2884,10 @@ private:
                     // раз в ~10с (по keep-alive клиента). Flush здесь, на g_quic_thread (тот же
                     // поток, что и writer), выталкивает пакет немедленно — событийно, без
                     // ожидания тика PumpOnce. Flush() на пустом батче — дешёвый no-op.
-                    if (g_server_gso_writer) g_server_gso_writer->Flush();
+                    // EIDOLON PERF-DIAG: EIDOLON_NO_FLUSH_PER_OBJECT=1 skips this to test
+                    // whether flush-per-256KB fragments GSO batching (PumpOnce still flushes).
+                    if (!g_no_flush_per_obj.load(std::memory_order_relaxed) && g_server_gso_writer)
+                        g_server_gso_writer->Flush();
                     // Backpressure: если окно "d" переполнено (медленный клиент) — не читаем
                     // cb_port дальше; ResumeDownstream возобновит после слива ниже low-watermark.
                     if (self->down_pub_ && self->down_pub_->BytesInWindow() > self->down_pub_->HighWatermark()) {
@@ -3552,11 +3625,15 @@ private:
         // advertised recv window (already 6MB stream/15MB session in the net stack);
         // these server-side windows mainly lift the UPLOAD direction. kB1AL was a
         // BBRv1-specific MoQT workaround and does not carry to BBRv2 (watch for regressions).
-        config_.SetConnectionOptionsToSend(quic::QuicTagVector{quic::kB2ON, quic::kIW50});
-        config_.SetClientConnectionOptions(quic::QuicTagVector{quic::kB2ON, quic::kIW50});
+        // EIDOLON PERF: carrier CC/option tags (default {kB2ON,kIW50}, override via
+        // EIDOLON_CC_TAGS). Server-side mainly governs the UPLOAD; the download CC is
+        // selected from the client's requested options (set in MoQTDialHelper).
+        config_.SetConnectionOptionsToSend(quic::QuicTagVector(g_cc_tags.begin(), g_cc_tags.end()));
+        config_.SetClientConnectionOptions(quic::QuicTagVector(g_cc_tags.begin(), g_cc_tags.end()));
         config_.SetInitialStreamFlowControlWindowToSend(8u * 1024u * 1024u);
         config_.SetInitialSessionFlowControlWindowToSend(24u * 1024u * 1024u);
-        LOG(INFO) << "EIDOLON_DIAG: PERF carrier CC=BBRv2(kB2ON) FC stream=8MB session=24MB";
+        LOG(INFO) << "EIDOLON_DIAG: PERF carrier CC tags=" << g_cc_tags.size()
+                  << " FC stream=8MB session=24MB";
 
         dispatcher_ = std::make_unique<quic::WebTransportOnlyDispatcher>(
                 &config_, crypto_config_.get(), version_manager_.get(),
@@ -3638,7 +3715,17 @@ private:
 
     void PumpOnce() {
         if (!event_loop_) return;
+        // EIDOLON PERF-DIAG: time each loop iteration + count them. If iters/sec during a
+        // download ~= objects/sec, the reposted-task event loop itself serializes the send
+        // (one send per Chromium task hop); if it is far higher, the loop is not the limit.
+        const base::TimeTicks t0 = base::TimeTicks::Now();
         event_loop_->RunEventLoopOnce(quic::QuicTime::Delta::FromMilliseconds(50));
+        if (g_diag_stats.load(std::memory_order_relaxed)) {
+            g_pump_busy_us.fetch_add(
+                    static_cast<uint64_t>((base::TimeTicks::Now() - t0).InMicroseconds()),
+                    std::memory_order_relaxed);
+            g_pump_iters.fetch_add(1, std::memory_order_relaxed);
+        }
         // GSO batch-writer КОПИТ исходящие пакеты и проталкивает их лишь при Flush().
         // Основной (событийный) Flush стоит в downstream-пути сразу после AddBytes на
         // g_quic_thread — он выталкивает данные без задержки. Этот Flush здесь — СТРАХОВКА
@@ -4255,6 +4342,35 @@ EIDOLON_EXPORT void eidolon_init() {
             }
             if (const char* tr = std::getenv("EIDOLON_TRACE"); tr && tr[0] == '1') {
                 g_eidolon_trace.store(true);
+            }
+            // EIDOLON PERF-DIAG: parse the runtime A/B knobs (defaults = current).
+            {
+                const char* ct = std::getenv("EIDOLON_CC_TAGS");
+                const std::string spec = ct ? std::string(ct) : std::string("B2ON,IW50");
+                size_t i = 0;
+                while (i <= spec.size()) {
+                    size_t j = spec.find_first_of(", ", i);
+                    const size_t end = (j == std::string::npos) ? spec.size() : j;
+                    const std::string tok = spec.substr(i, end - i);
+                    if (tok.size() == 4) {
+                        g_cc_tags.push_back(quic::MakeQuicTag(
+                                static_cast<uint8_t>(tok[0]), static_cast<uint8_t>(tok[1]),
+                                static_cast<uint8_t>(tok[2]), static_cast<uint8_t>(tok[3])));
+                    } else if (!tok.empty()) {
+                        LOG(WARNING) << "EIDOLON_DIAG: ignoring non-4char CC tag '" << tok << "'";
+                    }
+                    if (j == std::string::npos) break;
+                    i = j + 1;
+                }
+                LOG(INFO) << "EIDOLON_DIAG: CC tags spec='" << spec << "' count=" << g_cc_tags.size();
+            }
+            if (const char* ds = std::getenv("EIDOLON_DIAG_STATS"); ds && ds[0] == '1') {
+                g_diag_stats.store(true);
+                LOG(INFO) << "EIDOLON_DIAG: carrier stats logging ENABLED (250ms)";
+            }
+            if (const char* nf = std::getenv("EIDOLON_NO_FLUSH_PER_OBJECT"); nf && nf[0] == '1') {
+                g_no_flush_per_obj.store(true);
+                LOG(INFO) << "EIDOLON_DIAG: per-object GSO Flush DISABLED";
             }
         }
         g_exit_manager = new base::AtExitManager();
