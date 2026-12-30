@@ -642,8 +642,11 @@ struct EidolonSession {
         }
 #endif
 
-        // Аллоцируем буфер 64 КБ (достаточно для QUIC Datagram / Jumbo Frames)
-        read_buf_ = base::MakeRefCounted<net::IOBufferWithSize>(65536);
+        // EIDOLON PERF: 256 KiB read buffer (was 64 KiB). Larger origin reads => larger MoQT
+        // objects => ~4x fewer cross-thread read->publish->read cycles and GSO Flush() syscalls
+        // per MB, and far better GSO batching. This is the download-cadence cap; see
+        // EidolonMoqtFlow::OnTCPRead (the server download publish loop) and the other read_buf_.
+        read_buf_ = base::MakeRefCounted<net::IOBufferWithSize>(262144);
     }
 
 #if BUILDFLAG(IS_WIN)
@@ -729,7 +732,7 @@ struct EidolonSession {
     void OnFdReadable() {
         if (is_closed_ || socket_write_pending_) return;
 
-        std::vector<uint8_t> temp_buf(65536);
+        std::vector<uint8_t> temp_buf(262144);  // EIDOLON PERF: 256 KiB (was 64 KiB) — bigger upstream reads/objects
 
 #if BUILDFLAG(IS_POSIX)
         ssize_t bytes_read = HANDLE_EINTR(read(static_cast<int>(data_fd_), temp_buf.data(), temp_buf.size()));
@@ -1991,6 +1994,10 @@ public:
         // sets the client's own upload CC to BBRv2.
         quic_context->params()->connection_options.push_back(quic::kB2ON);
         quic_context->params()->client_connection_options.push_back(quic::kB2ON);
+        // EIDOLON PERF: larger initial congestion window (ICWND 50 pkts vs default 10) for a
+        // faster STARTUP ramp. Client-requested → the SERVER applies it to the download send.
+        quic_context->params()->connection_options.push_back(quic::kIW50);
+        quic_context->params()->client_connection_options.push_back(quic::kIW50);
         // P5.1/P5.2 (Фаза 5) — idle-timeout несущей 120с (дефолт ~30с мал для Doze-
         // heartbeat до 50с). Сервер ставит столько же; эффективный idle = min(обе стороны).
         // Все keep-alive-интервалы (15/25/50с) держатся строго ниже.
@@ -2211,7 +2218,7 @@ class BidirectionalPump : public base::RefCountedThreadSafe<BidirectionalPump> {
 public:
     BidirectionalPump(EidolonServerStream* quic_stream, scoped_refptr<base::SingleThreadTaskRunner> quic_runner)
             : quic_stream_(quic_stream), quic_runner_(std::move(quic_runner)),
-              read_buf_(base::MakeRefCounted<net::IOBufferWithSize>(65536)) {}
+              read_buf_(base::MakeRefCounted<net::IOBufferWithSize>(262144)) {}
 
     // Declarations only. Implementations moved below EidolonServerStream.
     void ConnectTCP(uint16_t cb_port, std::string token, std::string session_key, std::string flow_id);
@@ -2631,7 +2638,7 @@ public:
                     std::shared_ptr<std::string> dgram_token = nullptr)
             : cb_port_(cb_port), down_pub_(down_pub), session_(session),
               dgram_token_(std::move(dgram_token)),
-              read_buf_(base::MakeRefCounted<net::IOBufferWithSize>(65536)) {}
+              read_buf_(base::MakeRefCounted<net::IOBufferWithSize>(262144)) {}
 
     // [g_quic_thread] Колбэк после разбора преамбулы (dgram_token готов) -> ранний коннект
     // датаграм-cb_port. Если преамбула уже разобрана к моменту установки — вызываем сразу.
@@ -2825,7 +2832,7 @@ public:
                             moqt::MoqtSession* session, std::shared_ptr<std::string> dgram_token)
             : cb_port_(cb_port), down_pub_(down_pub), session_(session),
               dgram_token_(std::move(dgram_token)),
-              read_buf_(base::MakeRefCounted<net::IOBufferWithSize>(65536)) {}
+              read_buf_(base::MakeRefCounted<net::IOBufferWithSize>(262144)) {}
 
     // [g_quic_thread] Ранний коннект датаграм-cb_port: вызывается reliable-flow'ом сразу
     // после разбора преамбулы (dgram_token_ готов и СВЕЖ — в окне валидности токена ~15с).
@@ -3166,7 +3173,7 @@ public:
 private:
     friend class base::NoDestructor<EidolonCoverBroadcaster>;
     EidolonCoverBroadcaster()
-            : read_buf_(base::MakeRefCounted<net::IOBufferWithSize>(65536)) {}
+            : read_buf_(base::MakeRefCounted<net::IOBufferWithSize>(262144)) {}
 
     // [g_quic_thread] поднять источник: взвести want_connected_ и попросить g_io_thread коннектить.
     void StartSource() {
@@ -3501,8 +3508,8 @@ private:
         // advertised recv window (already 6MB stream/15MB session in the net stack);
         // these server-side windows mainly lift the UPLOAD direction. kB1AL was a
         // BBRv1-specific MoQT workaround and does not carry to BBRv2 (watch for regressions).
-        config_.SetConnectionOptionsToSend(quic::QuicTagVector{quic::kB2ON});
-        config_.SetClientConnectionOptions(quic::QuicTagVector{quic::kB2ON});
+        config_.SetConnectionOptionsToSend(quic::QuicTagVector{quic::kB2ON, quic::kIW50});
+        config_.SetClientConnectionOptions(quic::QuicTagVector{quic::kB2ON, quic::kIW50});
         config_.SetInitialStreamFlowControlWindowToSend(8u * 1024u * 1024u);
         config_.SetInitialSessionFlowControlWindowToSend(24u * 1024u * 1024u);
         LOG(INFO) << "EIDOLON_DIAG: PERF carrier CC=BBRv2(kB2ON) FC stream=8MB session=24MB";
@@ -3549,6 +3556,14 @@ private:
             delete this; return;
         }
         fd_ = *std::move(fd);
+        // EIDOLON PERF: enlarge the server UDP socket buffers (OS default is often ~212 KiB) so
+        // high-bitrate GSO send bursts are not dropped and inbound ACKs are not lost under
+        // userspace scheduling jitter. Server is the download SENDER → send buffer matters most.
+        // NB the kernel clamps to net.core.{wmem,rmem}_max; raise those on the host to benefit.
+        if (auto s = quic::socket_api::SetSendBufferSize(*fd_, 16u * 1024u * 1024u); !s.ok())
+            LOG(WARNING) << "EIDOLON_DIAG: PERF SetSendBufferSize failed: " << s;
+        if (auto s = quic::socket_api::SetReceiveBufferSize(*fd_, 16u * 1024u * 1024u); !s.ok())
+            LOG(WARNING) << "EIDOLON_DIAG: PERF SetReceiveBufferSize failed: " << s;
         auto io = quic::QuicServerIoHarness::Create(event_loop_.get(), dispatcher_.get(), *fd_);
         if (!io.ok()) {
             LOG(ERROR) << "eidolon: MoQT QuicServerIoHarness::Create failed: " << io.status();
