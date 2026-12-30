@@ -70,6 +70,32 @@ namespace {
 // would mean the event loop itself serializes the send.
     std::atomic<uint64_t> g_pump_iters{0};
     std::atomic<uint64_t> g_pump_busy_us{0};  // cumulative time inside RunEventLoopOnce
+
+// === Round 3 (download pipeline) — EIDOLON_PERF_PREP.md §9 ===
+// The server download feed (cb_port read -> publish) was a serialized one-chunk
+// ping-pong between g_io_thread and g_quic_thread: read 256KB, hop to g_quic_thread
+// to AddBytes+Flush, hop back to read the next. Only ONE chunk in flight -> publish
+// cadence was cross-thread-round-trip bound (~92 obj/s * 256KB ~= 23 MB/s), well under
+// the carrier bw-estimate. g_feed_pipeline lets g_io_thread read AHEAD up to N chunks
+// (bounded; the existing publisher-window watermark is the second bound). N=1 reproduces
+// the old serialized behavior. EIDOLON_FEED_PIPELINE=N.
+    std::atomic<int> g_feed_pipeline{4};
+// EIDOLON_FD_SNDBUF=bytes: SO_SNDBUF on the client's Go data_fd_ (socketpair). Default
+// kernel ~208KB caused EAGAIN stalls when Go drained in bursts; 0 = leave kernel default.
+    std::atomic<int> g_fd_sndbuf{4 * 1024 * 1024};
+// EIDOLON_COALESCE_FD=0/1: coalesce the client's pending downstream chunks into ONE
+// write() to the Go FD (fewer syscalls per GRO-coalesced batch). Default on.
+    std::atomic<bool> g_coalesce_fd{true};
+// Server feed counters (per build, cumulative; the carrier logger diffs samples).
+    std::atomic<uint64_t> g_feed_objs{0};    // downstream objects published
+    std::atomic<uint64_t> g_feed_bytes{0};   // downstream bytes published
+    std::atomic<uint64_t> g_feed_pauses{0};  // publisher-window watermark pauses
+// Client downstream-delivery counters (g_io_thread; single client session typical).
+    std::atomic<uint64_t> g_dl_objs{0};      // downstream objects received from carrier
+    std::atomic<uint64_t> g_dl_bytes{0};     // bytes written to the Go FD
+    std::atomic<uint64_t> g_dl_eagain{0};    // EAGAIN on the Go FD write
+    std::atomic<uint64_t> g_dl_writes{0};    // write() syscalls to the Go FD
+    std::atomic<uint64_t> g_dl_qdepth_max{0};// max pending_fd_writes_ depth seen
 }  // namespace
 #define EIDOLON_TRACE_LOG() LOG_IF(INFO, g_eidolon_trace.load(std::memory_order_relaxed))
 #include <algorithm>  // JA4: std::sort для sorted cipher/extension-списков
@@ -646,6 +672,7 @@ struct EidolonSession {
     bool socket_write_pending_ = false;
     bool socket_read_pending_ = false;
     std::vector<std::string> pending_fd_writes_;
+    base::TimeTicks last_dl_log_;  // Round 3 §9: throttle CLIENT[dl] diag to ~250ms
     // Заголовки ответа HTTP/3 (:status). ReadInitialHeaders ДОЛЖЕН их прочитать,
     // иначе QuicChromiumClientStream::OnBodyAvailable не отдаёт тело в ReadBody.
     quiche::HttpHeaderBlock quic_response_headers_;
@@ -659,6 +686,14 @@ struct EidolonSession {
         if (datagram_fd_ != 0) {
             int dflags = fcntl(static_cast<int>(datagram_fd_), F_GETFL, 0);
             fcntl(static_cast<int>(datagram_fd_), F_SETFL, dflags | O_NONBLOCK);
+        }
+        // Round 3 §9: enlarge the Go data_fd_ send buffer. Default kernel wmem (~208KB)
+        // filled fast when Go drained downstream in bursts -> write() EAGAIN -> the client
+        // stalls its downstream delivery (and, sharing g_io_thread with the carrier, delays
+        // ACK servicing). Best-effort; harmless on a pipe (ENOTSOCK ignored). data_fd_ is a
+        // Go socketpair/socket, so SO_SNDBUF applies. 0 => leave kernel default.
+        if (int sb = g_fd_sndbuf.load(std::memory_order_relaxed); sb > 0 && data_fd_ != 0) {
+            setsockopt(static_cast<int>(data_fd_), SOL_SOCKET, SO_SNDBUF, &sb, sizeof(sb));
         }
 #elif BUILDFLAG(IS_WIN)
         u_long mode = 1;
@@ -907,6 +942,21 @@ struct EidolonSession {
     void TryWriteToFd() {
         if (is_closed_) return;
 
+        // Round 3 §9: coalesce the backed-up downstream chunks into ONE write(). A
+        // GRO-coalesced carrier batch delivers many MoQT objects per wakeup; writing each
+        // separately is one syscall per object. Merge them so the whole batch leaves in a
+        // single write (concatenation is contiguous in the Go byte stream). Only when the
+        // queue has actually backed up (>1), so the common fast path is untouched.
+        if (g_coalesce_fd.load(std::memory_order_relaxed) && pending_fd_writes_.size() > 1) {
+            std::string merged;
+            size_t total = 0;
+            for (const auto& c : pending_fd_writes_) total += c.size();
+            merged.reserve(total);
+            for (const auto& c : pending_fd_writes_) merged.append(c);
+            pending_fd_writes_.clear();
+            pending_fd_writes_.push_back(std::move(merged));
+        }
+
         while (!pending_fd_writes_.empty()) {
             auto& chunk = pending_fd_writes_.front();
 
@@ -918,8 +968,10 @@ struct EidolonSession {
             bool is_eagain = (written == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
             if (written == SOCKET_ERROR) written = -1;
 #endif
+            g_dl_writes.fetch_add(1, std::memory_order_relaxed);
 
             if (written > 0) {
+                g_dl_bytes.fetch_add(static_cast<uint64_t>(written), std::memory_order_relaxed);
                 if (static_cast<size_t>(written) == chunk.size()) {
                     pending_fd_writes_.erase(pending_fd_writes_.begin());
                 } else {
@@ -927,6 +979,7 @@ struct EidolonSession {
                     break; // Ядро ОС перегружено, ждем готовности FD
                 }
             } else if (written < 0 && is_eagain) {
+                g_dl_eagain.fetch_add(1, std::memory_order_relaxed);
                 break; // Ждем доступности буфера FD
             } else {
                 Close(); // Фатальная ошибка Local Socket
@@ -967,7 +1020,53 @@ struct EidolonSession {
     void EnqueueFdWrite(absl::string_view data) {
         if (is_closed_ || data.empty()) return;
         pending_fd_writes_.push_back(std::string(data));
+        g_dl_objs.fetch_add(1, std::memory_order_relaxed);
+        // High-water of the delivery queue: if this climbs, Go is draining slower than the
+        // carrier delivers (client-delivery bound); if it stays ~0-1, delivery is not the cap.
+        if (uint64_t d = pending_fd_writes_.size();
+                d > g_dl_qdepth_max.load(std::memory_order_relaxed)) {
+            g_dl_qdepth_max.store(d, std::memory_order_relaxed);
+        }
         TryWriteToFd();
+        MaybeLogDownlinkStats();
+    }
+
+    // [g_io_thread] Round 3 §9: client-side download diagnostics, throttled to ~250ms and
+    // driven by the delivery path itself (no self-reposting task -> no lifetime/UAF risk; it
+    // only runs while objects are arriving, which is exactly when we care). Answers two
+    // questions the server CARRIER log cannot: (1) does the CLIENT observe the same inflated
+    // srtt (real path/queue, not a server-measurement artifact)? (2) is the deliver-to-Go
+    // pipeline backing up (qdepth/EAGAIN rising => client-delivery bound) or draining freely
+    // (qdepth ~0 => the cap is upstream of the client). NB: on a download the client's own
+    // cwnd/bw/lost reflect its tiny UPSTREAM (ACKs), so they are informational only.
+    void MaybeLogDownlinkStats() {
+        if (!g_diag_stats.load(std::memory_order_relaxed) || !is_moqt_) return;
+        base::TimeTicks now = base::TimeTicks::Now();
+        if (!last_dl_log_.is_null() && (now - last_dl_log_) < base::Milliseconds(250)) return;
+        last_dl_log_ = now;
+        uint64_t srtt = 0, mrtt = 0, cwnd = 0, infl = 0;
+        if (wt_client_ && wt_client_->session()) {
+            auto* wt = static_cast<quic::WebTransportHttp3*>(wt_client_->session());
+            quic::QuicSpdySession* qs = wt->eidolon_quic_session();
+            quic::QuicConnection* conn = qs ? qs->connection() : nullptr;
+            if (conn) {
+                const quic::QuicSentPacketManager& spm = conn->sent_packet_manager();
+                cwnd = static_cast<uint64_t>(spm.GetCongestionWindowInBytes());
+                infl = static_cast<uint64_t>(spm.GetBytesInFlight());
+                if (const quic::RttStats* rtt = spm.GetRttStats()) {
+                    srtt = static_cast<uint64_t>(rtt->smoothed_rtt().ToMicroseconds());
+                    mrtt = static_cast<uint64_t>(rtt->min_rtt().ToMicroseconds());
+                }
+            }
+        }
+        LOG(INFO) << "EIDOLON_DIAG: CLIENT[dl] srtt_us=" << srtt << " minrtt_us=" << mrtt
+                  << " up_cwnd=" << cwnd << " up_inflight=" << infl
+                  << " dl_objs=" << g_dl_objs.load(std::memory_order_relaxed)
+                  << " dl_bytes=" << g_dl_bytes.load(std::memory_order_relaxed)
+                  << " dl_writes=" << g_dl_writes.load(std::memory_order_relaxed)
+                  << " dl_eagain=" << g_dl_eagain.load(std::memory_order_relaxed)
+                  << " qdepth_now=" << pending_fd_writes_.size()
+                  << " qdepth_max=" << g_dl_qdepth_max.load(std::memory_order_relaxed);
     }
 
     // Снять backpressure восходящего потока: заново встать на чтение FD.
@@ -2762,6 +2861,7 @@ public:
     void ResumeDownstream() {
         if (!downstream_paused_) return;
         downstream_paused_ = false;
+        feed_wm_paused_.store(false);  // Round 3: let g_io_thread read again
         g_io_thread->task_runner()->PostTask(
                 FROM_HERE, base::BindOnce(&EidolonMoqtFlow::PumpTCPToDownstream, base::RetainedRef(this)));
     }
@@ -2820,7 +2920,15 @@ private:
                       << " lost=" << cs.packets_lost << " sent=" << cs.packets_sent
                       << " ecnCE=" << cs.num_ecn_marks_received.ce
                       << " pump_iters=" << g_pump_iters.load(std::memory_order_relaxed)
-                      << " pump_busy_us=" << g_pump_busy_us.load(std::memory_order_relaxed);
+                      << " pump_busy_us=" << g_pump_busy_us.load(std::memory_order_relaxed)
+                      // Round 3: feed cadence. feed_objs/feed_bytes cumulative (diff to get
+                      // publish rate); feed_inflight shows the pipeline is actually filling;
+                      // feed_pauses rising => the client (not the feed) is the bottleneck.
+                      << " feed_objs=" << g_feed_objs.load(std::memory_order_relaxed)
+                      << " feed_bytes=" << g_feed_bytes.load(std::memory_order_relaxed)
+                      << " feed_inflight=" << feed_inflight_.load()
+                      << " feed_pipeline=" << g_feed_pipeline.load(std::memory_order_relaxed)
+                      << " feed_pauses=" << g_feed_pauses.load(std::memory_order_relaxed);
         }
         g_quic_thread->task_runner()->PostDelayedTask(
                 FROM_HERE, base::BindOnce(&EidolonMoqtFlow::LogCarrierStats, base::RetainedRef(this)),
@@ -2865,18 +2973,31 @@ private:
         tcp_write_buf_.erase(0, static_cast<size_t>(rv));
         TryFlushTCP();
     }
+    // [g_io_thread] Issue a cb_port read if allowed. Gated by three bounds (Round 3 §9):
+    //   (1) tcp_read_pending_ — only one Read outstanding at a time;
+    //   (2) feed_wm_paused_   — publisher window over high-watermark (slow client);
+    //   (3) feed_inflight_ < g_feed_pipeline — bounded read-ahead depth.
+    // With depth=1 this reproduces the old serialized one-chunk ping-pong exactly.
     void PumpTCPToDownstream() {
-        if (!tcp_socket_) return;
+        if (!tcp_socket_ || tcp_read_pending_) return;
+        if (feed_wm_paused_.load()) return;
+        if (feed_inflight_.load() >= g_feed_pipeline.load(std::memory_order_relaxed)) return;
+        tcp_read_pending_ = true;
         int rv = tcp_socket_->Read(read_buf_.get(), read_buf_->size(),
                 base::BindOnce(&EidolonMoqtFlow::OnTCPRead, base::RetainedRef(this)));
         if (rv != net::ERR_IO_PENDING) OnTCPRead(rv);
     }
     void OnTCPRead(int rv) {
+        tcp_read_pending_ = false;
         if (rv <= 0) { tcp_socket_.reset(); return; }
-        // Отдаём порцию в "d"-паблишер на g_quic_thread, затем читаем дальше (back-pressure).
+        feed_inflight_.fetch_add(1);
+        // Отдаём порцию в "d"-паблишер на g_quic_thread; больше НЕ ждём round-trip, чтобы
+        // читать следующую (Round 3: читаем вперёд до g_feed_pipeline чанков — ниже).
         g_quic_thread->task_runner()->PostTask(
                 FROM_HERE, base::BindOnce([](scoped_refptr<EidolonMoqtFlow> self, std::string d) {
                     if (self->down_pub_) self->down_pub_->AddBytes(d);
+                    g_feed_objs.fetch_add(1, std::memory_order_relaxed);
+                    g_feed_bytes.fetch_add(d.size(), std::memory_order_relaxed);
                     // ПРОПИХ downstream СРАЗУ (throttle-фикс 2026-12-28): AddBytes синхронно
                     // уведомляет MoqtSession (OnNewObjectAvailable → запись объекта в стрим →
                     // пакет в GSO-буфер). Без явного Flush пакет висит в GSO до следующего
@@ -2888,16 +3009,25 @@ private:
                     // whether flush-per-256KB fragments GSO batching (PumpOnce still flushes).
                     if (!g_no_flush_per_obj.load(std::memory_order_relaxed) && g_server_gso_writer)
                         g_server_gso_writer->Flush();
-                    // Backpressure: если окно "d" переполнено (медленный клиент) — не читаем
-                    // cb_port дальше; ResumeDownstream возобновит после слива ниже low-watermark.
+                    self->feed_inflight_.fetch_sub(1);
+                    // Backpressure: окно "d" переполнено (медленный клиент) — пауза; ResumeDownstream
+                    // возобновит после слива ниже low-watermark. Иначе освободили слот конвейера —
+                    // будим g_io_thread дочитать (держим конвейер полным).
                     if (self->down_pub_ && self->down_pub_->BytesInWindow() > self->down_pub_->HighWatermark()) {
-                        self->downstream_paused_ = true;
+                        if (!self->downstream_paused_) {  // idempotent across pipelined chunks
+                            self->downstream_paused_ = true;
+                            self->feed_wm_paused_.store(true);
+                            g_feed_pauses.fetch_add(1, std::memory_order_relaxed);
+                        }
                     } else {
                         g_io_thread->task_runner()->PostTask(
                                 FROM_HERE, base::BindOnce(&EidolonMoqtFlow::PumpTCPToDownstream, self));
                     }
                 }, base::RetainedRef(this), std::string(read_buf_->data(), rv)));
         WakeQuicLoop();
+        // Round 3 read-ahead: try to read the next chunk right now. PumpTCPToDownstream
+        // re-checks all three bounds, so this is a no-op once the pipeline is full.
+        PumpTCPToDownstream();
     }
 
     uint16_t cb_port_;
@@ -2913,6 +3043,10 @@ private:
     bool tcp_connected_ = false;                // g_io_thread
     bool tcp_write_pending_ = false;            // g_io_thread
     std::string tcp_write_buf_;                 // g_io_thread
+    // Round 3 §9 — download feed pipelining.
+    std::atomic<int> feed_inflight_{0};         // cb_port chunks read-but-not-yet-published
+    std::atomic<bool> feed_wm_paused_{false};   // mirror of downstream_paused_, readable on g_io_thread
+    bool tcp_read_pending_ = false;             // g_io_thread: a cb_port Read is outstanding
 };
 
 // Подписчик восходящего трека "u" на сервере -> байты в мост.
@@ -4346,14 +4480,15 @@ EIDOLON_EXPORT void eidolon_init() {
             // EIDOLON PERF-DIAG: parse the runtime A/B knobs (defaults = current).
             {
                 // EIDOLON PERF: default = BBRv2 + aggressive loss-tolerant tuning, the
-                // best-measured combo on 2026-12-30 (32 MB/s vs 21 baseline). B2LO ignores
-                // inflight_lo so BBRv2 does NOT throttle on the ~3% path loss that capped it;
-                // BBQ2 (2.885 STARTUP gain) + BBHI (grow inflight_hi) ramp fast; IW50 initial
-                // window. Correct posture for a censorship tunnel (push through loss). Override
-                // via EIDOLON_CC_TAGS. Pairs with receive-GRO (kEnableUdpGro) to cut the loss.
+                // §8 result (2026-12-30): with receive-GRO + the 8MB recv buffer (no socket
+                // drops), the aggressive BBQ2+BBHI combo BUFFERBLOATS (21 MB/s @ 133ms srtt)
+                // because a loss-ignoring CC + a big non-dropping buffer has no signal to stop
+                // it building a deep queue. B2LO alone (ignore inflight_lo so BBRv2 does not
+                // throttle on path loss) keeps the loss-tolerance WITHOUT the bloat: ~26-27 MB/s
+                // @ ~35ms srtt. Dropped BBQ2/BBHI from the default. Override via EIDOLON_CC_TAGS.
                 const char* ct = std::getenv("EIDOLON_CC_TAGS");
                 const std::string spec = ct ? std::string(ct)
-                                            : std::string("B2ON,BBQ2,BBHI,B2LO,IW50");
+                                            : std::string("B2ON,B2LO,IW50");
                 size_t i = 0;
                 while (i <= spec.size()) {
                     size_t j = spec.find_first_of(", ", i);
@@ -4378,6 +4513,22 @@ EIDOLON_EXPORT void eidolon_init() {
             if (const char* nf = std::getenv("EIDOLON_NO_FLUSH_PER_OBJECT"); nf && nf[0] == '1') {
                 g_no_flush_per_obj.store(true);
                 LOG(INFO) << "EIDOLON_DIAG: per-object GSO Flush DISABLED";
+            }
+            // Round 3 knobs.
+            if (const char* fp = std::getenv("EIDOLON_FEED_PIPELINE"); fp && fp[0]) {
+                int n = atoi(fp);
+                if (n >= 1 && n <= 64) g_feed_pipeline.store(n);
+                LOG(INFO) << "EIDOLON_DIAG: server feed pipeline depth=" << g_feed_pipeline.load();
+            }
+            if (const char* sb = std::getenv("EIDOLON_FD_SNDBUF"); sb && sb[0]) {
+                int n = atoi(sb);
+                if (n >= 0 && n <= 64 * 1024 * 1024) g_fd_sndbuf.store(n);
+                LOG(INFO) << "EIDOLON_DIAG: client Go-FD SO_SNDBUF=" << g_fd_sndbuf.load();
+            }
+            if (const char* cf = std::getenv("EIDOLON_COALESCE_FD"); cf && cf[0]) {
+                g_coalesce_fd.store(cf[0] == '1');
+                LOG(INFO) << "EIDOLON_DIAG: client Go-FD write coalescing="
+                          << g_coalesce_fd.load();
             }
         }
         g_exit_manager = new base::AtExitManager();
