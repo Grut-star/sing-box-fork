@@ -274,132 +274,132 @@ static std::string& EidolonResumptionDirRef() {
 // уже реализует in-memory хранилище + GetSize/GetMaxSize/UpdateMaxSize/ClearEarlyData/
 // OnNewTokenReceived/RemoveExpiredEntries/Clear, а мы переопределяем лишь Insert+Lookup.
 class EidolonPersistentSessionCache : public quic::QuicClientSessionCache {
-public:
-    explicit EidolonPersistentSessionCache(std::string dir) : dir_(std::move(dir)) {}
+ public:
+  explicit EidolonPersistentSessionCache(std::string dir) : dir_(std::move(dir)) {}
 
-    void Insert(const quic::QuicServerId& server_id,
-                bssl::UniquePtr<SSL_SESSION> session,
-                const quic::TransportParameters& params,
-                const quic::ApplicationState* application_state) override {
-        // Сериализуем ДО передачи в базу (после move session опустеет).
-        if (!dir_.empty() && session) {
-            PersistSession(server_id, session.get());
-        }
-        quic::QuicClientSessionCache::Insert(server_id, std::move(session), params,
-                                             application_state);
+  void Insert(const quic::QuicServerId& server_id,
+              bssl::UniquePtr<SSL_SESSION> session,
+              const quic::TransportParameters& params,
+              const quic::ApplicationState* application_state) override {
+    // Сериализуем ДО передачи в базу (после move session опустеет).
+    if (!dir_.empty() && session) {
+      PersistSession(server_id, session.get());
     }
+    quic::QuicClientSessionCache::Insert(server_id, std::move(session), params,
+                                         application_state);
+  }
 
-    std::unique_ptr<quic::QuicResumptionState> Lookup(
-            const quic::QuicServerId& server_id, quic::QuicWallTime now,
-            const SSL_CTX* ctx) override {
-        // 1) In-process тикет этого запуска → 0-RTT разрешён (anti-replay-кэш жив).
-        if (auto st = quic::QuicClientSessionCache::Lookup(server_id, now, ctx)) {
-            return st;
-        }
-        // 2) Тикет с диска, переживший перезапуск → ТОЛЬКО 1-RTT.
-        if (dir_.empty()) return nullptr;
-        const std::string path = PathFor(server_id);
-        std::string blob;
-        if (!ReadFileRaw(path, &blob) || blob.empty()) return nullptr;
-        unlink(path.c_str());  // single-use: тикет одноразовый (TLS1.3 anti-replay на сервере)
-        bssl::UniquePtr<SSL_SESSION> sess(SSL_SESSION_from_bytes(
-                reinterpret_cast<const uint8_t*>(blob.data()), blob.size(), ctx));
-        if (!sess) return nullptr;
-        // Снимаем early-data с тикета. Сессия от сервера early-data-capable, поэтому с ней
-        // BoringSSL входит в 0-RTT → TlsClientHandshaker::OnEnterEarlyData →
-        // PrepareZeroRttConfig, который ТРЕБУЕТ cached transport_params. Мы их не храним,
-        // поэтому handshake падал ("Unable to parse cached transport parameters", проверено
-        // на redroid 2026-11-02). Без early-data идёт чистый 1-RTT resumption, а cached
-        // transport_params там не нужны вовсе (их читает лишь 0-RTT-путь). Это ровно наш
-        // замысел: с диска ТОЛЬКО 1-RTT (anti-replay 0-RTT живёт в памяти и гибнет с
-        // процессом). SSL_SESSION_copy_without_early_data: если early-data уже нет — вернёт
-        // тот же объект с ++refcount; владение результатом наше.
-        bssl::UniquePtr<SSL_SESSION> sess_1rtt(
-                SSL_SESSION_copy_without_early_data(sess.get()));
-        if (!sess_1rtt) return nullptr;
-        auto state = std::make_unique<quic::QuicResumptionState>();
-        state->tls_session = std::move(sess_1rtt);
-        // transport_params / application_state ОСТАВЛЯЕМ null: они нужны лишь 0-RTT-пути,
-        // который мы только что исключили, сняв early-data с сессии.
-        LOG(INFO) << "EIDOLON_DIAG: P5.4 resumption ticket loaded from disk (1-RTT) for "
-                  << server_id.host() << ":" << server_id.port();
-        return state;
+  std::unique_ptr<quic::QuicResumptionState> Lookup(
+      const quic::QuicServerId& server_id, quic::QuicWallTime now,
+      const SSL_CTX* ctx) override {
+    // 1) In-process тикет этого запуска → 0-RTT разрешён (anti-replay-кэш жив).
+    if (auto st = quic::QuicClientSessionCache::Lookup(server_id, now, ctx)) {
+      return st;
     }
+    // 2) Тикет с диска, переживший перезапуск → ТОЛЬКО 1-RTT.
+    if (dir_.empty()) return nullptr;
+    const std::string path = PathFor(server_id);
+    std::string blob;
+    if (!ReadFileRaw(path, &blob) || blob.empty()) return nullptr;
+    unlink(path.c_str());  // single-use: тикет одноразовый (TLS1.3 anti-replay на сервере)
+    bssl::UniquePtr<SSL_SESSION> sess(SSL_SESSION_from_bytes(
+        reinterpret_cast<const uint8_t*>(blob.data()), blob.size(), ctx));
+    if (!sess) return nullptr;
+    // Снимаем early-data с тикета. Сессия от сервера early-data-capable, поэтому с ней
+    // BoringSSL входит в 0-RTT → TlsClientHandshaker::OnEnterEarlyData →
+    // PrepareZeroRttConfig, который ТРЕБУЕТ cached transport_params. Мы их не храним,
+    // поэтому handshake падал ("Unable to parse cached transport parameters", проверено
+    // на redroid 2026-11-02). Без early-data идёт чистый 1-RTT resumption, а cached
+    // transport_params там не нужны вовсе (их читает лишь 0-RTT-путь). Это ровно наш
+    // замысел: с диска ТОЛЬКО 1-RTT (anti-replay 0-RTT живёт в памяти и гибнет с
+    // процессом). SSL_SESSION_copy_without_early_data: если early-data уже нет — вернёт
+    // тот же объект с ++refcount; владение результатом наше.
+    bssl::UniquePtr<SSL_SESSION> sess_1rtt(
+        SSL_SESSION_copy_without_early_data(sess.get()));
+    if (!sess_1rtt) return nullptr;
+    auto state = std::make_unique<quic::QuicResumptionState>();
+    state->tls_session = std::move(sess_1rtt);
+    // transport_params / application_state ОСТАВЛЯЕМ null: они нужны лишь 0-RTT-пути,
+    // который мы только что исключили, сняв early-data с сессии.
+    LOG(INFO) << "EIDOLON_DIAG: P5.4 resumption ticket loaded from disk (1-RTT) for "
+              << server_id.host() << ":" << server_id.port();
+    return state;
+  }
 
-    // ClearEarlyData/OnNewTokenReceived/RemoveExpiredEntries/Clear/GetSize/GetMaxSize/
-    // UpdateMaxSize НАСЛЕДУЕМ от QuicClientSessionCache без изменений. Диск на Clear() не
-    // чистим: файлы одноразовые (перезатираются на Insert, удаляются на Lookup).
+  // ClearEarlyData/OnNewTokenReceived/RemoveExpiredEntries/Clear/GetSize/GetMaxSize/
+  // UpdateMaxSize НАСЛЕДУЕМ от QuicClientSessionCache без изменений. Диск на Clear() не
+  // чистим: файлы одноразовые (перезатираются на Insert, удаляются на Lookup).
 
-private:
-    std::string PathFor(const quic::QuicServerId& server_id) const {
-        std::string key = server_id.host() + ":" + std::to_string(server_id.port());
-        std::string san;
-        san.reserve(key.size());
-        for (char c : key) {
-            const bool safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                              (c >= '0' && c <= '9') || c == '.' || c == '-';
-            san.push_back(safe ? c : '_');
-        }
-        return dir_ + "/eidolon_rs_" + san + ".bin";
+ private:
+  std::string PathFor(const quic::QuicServerId& server_id) const {
+    std::string key = server_id.host() + ":" + std::to_string(server_id.port());
+    std::string san;
+    san.reserve(key.size());
+    for (char c : key) {
+      const bool safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '-';
+      san.push_back(safe ? c : '_');
     }
+    return dir_ + "/eidolon_rs_" + san + ".bin";
+  }
 
-    void PersistSession(const quic::QuicServerId& server_id, const SSL_SESSION* session) {
-        uint8_t* out = nullptr;
-        size_t out_len = 0;
-        if (!SSL_SESSION_to_bytes(session, &out, &out_len) || out_len == 0) {
-            if (out) OPENSSL_free(out);
-            return;
-        }
-        // Атомарно: temp + fsync + rename, чтобы прерывание процесса не оставило полу-файл
-        // (тот же приём, что в Go-распаковке ассетов). O_CLOEXEC — тикет не утечёт в ffmpeg-cover.
-        const std::string path = PathFor(server_id);
-        const std::string tmp = path + ".tmp";
-        int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        if (fd >= 0) {
-            bool ok = WriteAll(fd, out, out_len);
-            if (ok) ok = (fsync(fd) == 0);
-            close(fd);
-            if (ok && rename(tmp.c_str(), path.c_str()) == 0) {
-                // успех
-            } else {
-                unlink(tmp.c_str());
-            }
-        }
-        OPENSSL_free(out);
+  void PersistSession(const quic::QuicServerId& server_id, const SSL_SESSION* session) {
+    uint8_t* out = nullptr;
+    size_t out_len = 0;
+    if (!SSL_SESSION_to_bytes(session, &out, &out_len) || out_len == 0) {
+      if (out) OPENSSL_free(out);
+      return;
     }
-
-    static bool WriteAll(int fd, const uint8_t* p, size_t n) {
-        size_t off = 0;
-        while (off < n) {
-            ssize_t w = write(fd, p + off, n - off);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                return false;
-            }
-            off += static_cast<size_t>(w);
-        }
-        return true;
+    // Атомарно: temp + fsync + rename, чтобы прерывание процесса не оставило полу-файл
+    // (тот же приём, что в Go-распаковке ассетов). O_CLOEXEC — тикет не утечёт в ffmpeg-cover.
+    const std::string path = PathFor(server_id);
+    const std::string tmp = path + ".tmp";
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+      bool ok = WriteAll(fd, out, out_len);
+      if (ok) ok = (fsync(fd) == 0);
+      close(fd);
+      if (ok && rename(tmp.c_str(), path.c_str()) == 0) {
+        // успех
+      } else {
+        unlink(tmp.c_str());
+      }
     }
+    OPENSSL_free(out);
+  }
 
-    static bool ReadFileRaw(const std::string& path, std::string* out) {
-        int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return false;
-        char buf[4096];
-        for (;;) {
-            ssize_t r = read(fd, buf, sizeof(buf));
-            if (r < 0) {
-                if (errno == EINTR) continue;
-                close(fd);
-                return false;
-            }
-            if (r == 0) break;
-            out->append(buf, static_cast<size_t>(r));
-        }
+  static bool WriteAll(int fd, const uint8_t* p, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+      ssize_t w = write(fd, p + off, n - off);
+      if (w < 0) {
+        if (errno == EINTR) continue;
+        return false;
+      }
+      off += static_cast<size_t>(w);
+    }
+    return true;
+  }
+
+  static bool ReadFileRaw(const std::string& path, std::string* out) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[4096];
+    for (;;) {
+      ssize_t r = read(fd, buf, sizeof(buf));
+      if (r < 0) {
+        if (errno == EINTR) continue;
         close(fd);
-        return true;
+        return false;
+      }
+      if (r == 0) break;
+      out->append(buf, static_cast<size_t>(r));
     }
+    close(fd);
+    return true;
+  }
 
-    std::string dir_;
+  std::string dir_;
 };
 
 static std::shared_ptr<quic::SessionCache>& EidolonSharedSessionCacheRef() {
@@ -746,7 +746,7 @@ struct EidolonSession {
         // MoQT: байты из Go-FD -> объекты нашего восходящего трека (без Chromium-сокета).
         if (is_moqt_) {
             EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: OnFdReadable(MoQT) bytes_read=" << bytes_read
-                                << " eagain=" << is_eagain;
+                      << " eagain=" << is_eagain;
             if (bytes_read > 0) {
                 PublishUpstreamBytes(std::string_view(reinterpret_cast<char*>(temp_buf.data()),
                                                       static_cast<size_t>(bytes_read)));
@@ -1142,8 +1142,18 @@ static std::string g_cover_track = "audio";
 // MoQT data-plane (Фаза 2): кастомный надёжный паблишер + подписчик туннеля
 // -------------------------------------------------------------------------
 // Watermark'и backpressure восходящего потока (байты недоставленных объектов в окне).
-static constexpr uint64_t kMoqtUpstreamHighWatermark = 1u << 20;       // 1 MiB -> пауза чтения FD
-static constexpr uint64_t kMoqtUpstreamLowWatermark  = 256u * 1024;    // 256 KiB -> возобновление
+// EIDOLON PERF: ADAPTIVE backpressure on in-flight (published-but-undelivered) bytes.
+// A fixed cap is wrong: on a real-RTT path max throughput ≈ cap / RTT, so the old 1 MiB cap
+// throttled a 35 ms path to ~24 MB/s regardless of windows/CC, while a large fixed cap would
+// bloat a slow channel. Instead the bound is sized to the MEASURED delivery rate × a target
+// buffer-time (EidolonTrackPublisher::HighWatermark): fast channel → large bound (fills the BDP
+// pipe), poor channel → small bound (no bufferbloat / latency blowup), keeping the original
+// anti-oversaturation intent. Floor = never worse than the old 1 MiB; cap = per-flow memory guard.
+// (cwnd-sizing would be ideal but the QuicConnection isn't reachable through the WebTransport/MoQT
+// abstraction here; rate×target is a self-contained proxy, tunable via the target.)
+static constexpr double   kMoqtWmTargetSec = 0.150;      // target buffer-time (≥ RTT → fills pipe)
+static constexpr uint64_t kMoqtWmFloor     = 1u << 20;   // 1 MiB floor (startup / never-worse-than-old)
+static constexpr uint64_t kMoqtWmCap       = 16u << 20;  // 16 MiB cap (per-flow memory guard)
 
 // EidolonTrackPublisher: байтопоток туннеля -> MoQT-объекты в group 0 / subgroup 0 с
 // возрастающим object_id. Один subgroup = один надёжный WT-стрим, поэтому порядок и
@@ -1175,8 +1185,8 @@ public:
                 md, quiche::QuicheMemSlice::Copy(data), /*fin_after_this=*/false));
         bytes_in_window_ += data.size();
         EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: TrackPublisher[" << track_.ToString() << "] AddBytes id="
-                            << id << " size=" << data.size() << " listeners=" << listeners_.size()
-                            << " window=" << bytes_in_window_;
+                  << id << " size=" << data.size() << " listeners=" << listeners_.size()
+                  << " window=" << bytes_in_window_;
         for (moqt::MoqtObjectListener* l : listeners_) {
             l->OnNewObjectAvailable(loc, /*subgroup=*/0, moqt::kDefaultPublisherPriority);
         }
@@ -1192,6 +1202,17 @@ public:
     }
 
     uint64_t BytesInWindow() const { return bytes_in_window_; }
+
+    // EIDOLON PERF: adaptive backpressure bound = measured delivery rate × target buffer-time,
+    // clamped to [floor, cap]. The rate is an EWMA updated as objects are delivered (GetCachedObject).
+    // Called on g_quic_thread (same as AddBytes / GetCachedObject), so no locking.
+    uint64_t HighWatermark() const {
+        uint64_t hi = static_cast<uint64_t>(ewma_rate_bps_ * kMoqtWmTargetSec);
+        if (hi < kMoqtWmFloor) hi = kMoqtWmFloor;
+        if (hi > kMoqtWmCap)   hi = kMoqtWmCap;
+        return hi;
+    }
+    uint64_t LowWatermark() const { return HighWatermark() / 2; }
     // Переустановить resume-колбэк после конструирования (нужно, когда продюсер
     // создаётся позже паблишера — серверный "d"-трек).
     void SetOnResumable(std::function<void()> f) { on_resumable_ = std::move(f); }
@@ -1203,18 +1224,22 @@ public:
             uint64_t group, std::optional<uint64_t> subgroup, uint64_t min_object,
             uint64_t offset) const override {
         EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: TrackPublisher[" << track_.ToString() << "] GetCachedObject group="
-                            << group << " min_object=" << min_object << " offset=" << offset
-                            << " window_objs=" << window_.size();
+                  << group << " min_object=" << min_object << " offset=" << offset
+                  << " window_objs=" << window_.size();
         if (group != 0) return std::nullopt;
         auto it = window_.lower_bound(min_object);
         if (it == window_.end()) return std::nullopt;  // ещё не произведён — ждём OnNewObjectAvailable
         if (min_object > highest_pulled_) {
             highest_pulled_ = min_object;               // всё < min_object доставлено -> эвикт
+            uint64_t evicted = 0;
             while (!window_.empty() && window_.begin()->first < highest_pulled_) {
-                bytes_in_window_ -= window_.begin()->second->metadata().payload_length;
+                const uint64_t n = window_.begin()->second->metadata().payload_length;
+                bytes_in_window_ -= n;
+                evicted += n;
                 window_.erase(window_.begin());
             }
-            if (on_resumable_ && bytes_in_window_ <= kMoqtUpstreamLowWatermark) on_resumable_();
+            UpdateDeliveryRate(evicted);                 // EIDOLON PERF: feed the adaptive watermark
+            if (on_resumable_ && bytes_in_window_ <= LowWatermark()) on_resumable_();
         }
         return it->second->ToPublishedObject(offset);
     }
@@ -1301,6 +1326,22 @@ public:
     }
 
 private:
+    // EIDOLON PERF: EWMA of delivery rate (bytes/sec), updated as objects are evicted (delivered).
+    // g_quic_thread only; drives HighWatermark()/LowWatermark(). Resamples ~every 50 ms.
+    void UpdateDeliveryRate(uint64_t delivered) const {
+        if (delivered == 0) return;
+        const quic::QuicTime now = clock_->ApproximateNow();
+        delivered_acc_ += delivered;
+        if (rate_epoch_ == quic::QuicTime::Zero()) { rate_epoch_ = now; return; }
+        const int64_t us = (now - rate_epoch_).ToMicroseconds();
+        if (us >= 50000) {
+            const double inst = static_cast<double>(delivered_acc_) * 1e6 / static_cast<double>(us);
+            ewma_rate_bps_ = (ewma_rate_bps_ <= 0.0) ? inst : (0.75 * ewma_rate_bps_ + 0.25 * inst);
+            delivered_acc_ = 0;
+            rate_epoch_ = now;
+        }
+    }
+
     moqt::FullTrackName track_;
     raw_ptr<const quic::QuicClock> clock_;
     std::function<void()> on_resumable_;
@@ -1309,6 +1350,9 @@ private:
     uint64_t next_object_id_ = 0;
     mutable uint64_t bytes_in_window_ = 0;
     mutable uint64_t highest_pulled_ = 0;
+    mutable double ewma_rate_bps_ = 0.0;                  // EIDOLON PERF: adaptive-watermark rate estimate
+    mutable uint64_t delivered_acc_ = 0;                  // bytes delivered since last rate sample
+    mutable quic::QuicTime rate_epoch_ = quic::QuicTime::Zero();
     bool closed_ = false;
     bool backlog_replayed_ = false;  // backlog реплеится один раз (первой подписке)
     absl::flat_hash_set<moqt::MoqtObjectListener*> listeners_;
@@ -1495,7 +1539,7 @@ void EidolonSession::PublishUpstreamBytes(std::string_view data) {
         moqt_local_pub_raw_->AddBytes(data);
     }
 #if BUILDFLAG(IS_POSIX)
-    if (moqt_local_pub_raw_->BytesInWindow() > kMoqtUpstreamHighWatermark) {
+    if (moqt_local_pub_raw_->BytesInWindow() > moqt_local_pub_raw_->HighWatermark()) {
         fd_read_controller_.reset();   // backpressure: пауза чтения FD
         moqt_upstream_paused_ = true;
     }
@@ -2773,7 +2817,7 @@ private:
                     if (g_server_gso_writer) g_server_gso_writer->Flush();
                     // Backpressure: если окно "d" переполнено (медленный клиент) — не читаем
                     // cb_port дальше; ResumeDownstream возобновит после слива ниже low-watermark.
-                    if (self->down_pub_ && self->down_pub_->BytesInWindow() > kMoqtUpstreamHighWatermark) {
+                    if (self->down_pub_ && self->down_pub_->BytesInWindow() > self->down_pub_->HighWatermark()) {
                         self->downstream_paused_ = true;
                     } else {
                         g_io_thread->task_runner()->PostTask(
@@ -3635,154 +3679,154 @@ private:
 namespace {
 
 // Контекст валидации пути: отдаёт writer пробного (нового) сокета.
-    class EidolonMigrationPathContext : public quic::QuicPathValidationContext {
-    public:
-        EidolonMigrationPathContext(const quic::QuicSocketAddress& self,
-                                    const quic::QuicSocketAddress& peer,
-                                    quic::QuicPacketWriter* writer)
-                : quic::QuicPathValidationContext(self, peer), writer_(writer) {}
-        quic::QuicPacketWriter* WriterToUse() override { return writer_; }
+class EidolonMigrationPathContext : public quic::QuicPathValidationContext {
+ public:
+  EidolonMigrationPathContext(const quic::QuicSocketAddress& self,
+                              const quic::QuicSocketAddress& peer,
+                              quic::QuicPacketWriter* writer)
+      : quic::QuicPathValidationContext(self, peer), writer_(writer) {}
+  quic::QuicPacketWriter* WriterToUse() override { return writer_; }
 
-    private:
-        raw_ptr<quic::QuicPacketWriter> writer_;  // не владеет (владеет клиент до коммита)
-    };
+ private:
+  raw_ptr<quic::QuicPacketWriter> writer_;  // не владеет (владеет клиент до коммита)
+};
 
 // Result-delegate: на успехе валидации коммитим миграцию, иначе отменяем.
-    class EidolonMigrationResultDelegate
-            : public quic::QuicPathValidator::ResultDelegate {
-    public:
-        explicit EidolonMigrationResultDelegate(
-                net::DedicatedWebTransportHttp3Client* client)
-                : client_(client) {}
-        void OnPathValidationSuccess(
-                std::unique_ptr<quic::QuicPathValidationContext> context,
-                quic::QuicTime /*start_time*/) override {
-            LOG(INFO) << "EIDOLON_DIAG: migration path validated OK";
-            client_->EidolonCommitMigration(std::move(context));
-        }
-        void OnPathValidationFailure(
-                std::unique_ptr<quic::QuicPathValidationContext> /*context*/) override {
-            LOG(INFO) << "EIDOLON_DIAG: migration path validation FAILED";
-            client_->EidolonAbortMigration();
-        }
+class EidolonMigrationResultDelegate
+    : public quic::QuicPathValidator::ResultDelegate {
+ public:
+  explicit EidolonMigrationResultDelegate(
+      net::DedicatedWebTransportHttp3Client* client)
+      : client_(client) {}
+  void OnPathValidationSuccess(
+      std::unique_ptr<quic::QuicPathValidationContext> context,
+      quic::QuicTime /*start_time*/) override {
+    LOG(INFO) << "EIDOLON_DIAG: migration path validated OK";
+    client_->EidolonCommitMigration(std::move(context));
+  }
+  void OnPathValidationFailure(
+      std::unique_ptr<quic::QuicPathValidationContext> /*context*/) override {
+    LOG(INFO) << "EIDOLON_DIAG: migration path validation FAILED";
+    client_->EidolonAbortMigration();
+  }
 
-    private:
-        raw_ptr<net::DedicatedWebTransportHttp3Client> client_;
-    };
+ private:
+  raw_ptr<net::DedicatedWebTransportHttp3Client> client_;
+};
 
 }  // namespace
 
 void net::DedicatedWebTransportHttp3Client::EidolonMigrateToNetwork(
-        net::handles::NetworkHandle network) {
-    if (!connection_ || !connection_->connected()) {
-        LOG(INFO) << "EIDOLON_DIAG: migrate skipped (connection not ready)";
-        return;
-    }
-    if (eidolon_probe_socket_ || eidolon_probe_reader_) {
-        LOG(INFO) << "EIDOLON_DIAG: migrate already in progress, ignoring";
-        return;
-    }
-    LOG(INFO) << "EIDOLON_DIAG: EidolonMigrateToNetwork network=" << network;
+    net::handles::NetworkHandle network) {
+  if (!connection_ || !connection_->connected()) {
+    LOG(INFO) << "EIDOLON_DIAG: migrate skipped (connection not ready)";
+    return;
+  }
+  if (eidolon_probe_socket_ || eidolon_probe_reader_) {
+    LOG(INFO) << "EIDOLON_DIAG: migrate already in progress, ignoring";
+    return;
+  }
+  LOG(INFO) << "EIDOLON_DIAG: EidolonMigrateToNetwork network=" << network;
 
-    // Пробный сокет на новой сети. Привязка к NetworkHandle сама маршрутизирует в
-    // неё и обходит VPN-TUN на Android.
-    eidolon_probe_socket_ =
-            context_->GetNetworkSessionContext()
-                    ->client_socket_factory->CreateDatagramClientSocket(
-                            net::DatagramSocket::DEFAULT_BIND, network, net_log_.net_log(),
-                            net_log_.source());
-    if (quic_context_->params()->enable_socket_recv_optimization)
-        eidolon_probe_socket_->EnableRecvOptimization();
-    eidolon_probe_socket_->UseNonBlockingIO();
+  // Пробный сокет на новой сети. Привязка к NetworkHandle сама маршрутизирует в
+  // неё и обходит VPN-TUN на Android.
+  eidolon_probe_socket_ =
+      context_->GetNetworkSessionContext()
+          ->client_socket_factory->CreateDatagramClientSocket(
+              net::DatagramSocket::DEFAULT_BIND, network, net_log_.net_log(),
+              net_log_.source());
+  if (quic_context_->params()->enable_socket_recv_optimization)
+    eidolon_probe_socket_->EnableRecvOptimization();
+  eidolon_probe_socket_->UseNonBlockingIO();
 
-    net::IPEndPoint peer_ip = net::ToIPEndPoint(connection_->peer_address());
-    int rv = eidolon_probe_socket_->ConnectAsync(
-            peer_ip,
-            base::BindOnce(
-                    &net::DedicatedWebTransportHttp3Client::EidolonOnProbeConnected,
-                    base::Unretained(this), connection_->peer_address()));
-    if (rv != net::ERR_IO_PENDING)
-        EidolonOnProbeConnected(connection_->peer_address(), rv);
+  net::IPEndPoint peer_ip = net::ToIPEndPoint(connection_->peer_address());
+  int rv = eidolon_probe_socket_->ConnectAsync(
+      peer_ip,
+      base::BindOnce(
+          &net::DedicatedWebTransportHttp3Client::EidolonOnProbeConnected,
+          base::Unretained(this), connection_->peer_address()));
+  if (rv != net::ERR_IO_PENDING)
+    EidolonOnProbeConnected(connection_->peer_address(), rv);
 }
 
 void net::DedicatedWebTransportHttp3Client::EidolonOnProbeConnected(
-        quic::QuicSocketAddress peer, int rv) {
-    if (rv != net::OK || !eidolon_probe_socket_) {
-        LOG(INFO) << "EIDOLON_DIAG: migrate probe connect failed rv=" << rv;
-        EidolonAbortMigration();
-        return;
-    }
-    eidolon_probe_socket_->SetReceiveBufferSize(net::kQuicSocketReceiveBufferSize);
-    int dnf = eidolon_probe_socket_->SetDoNotFragment();
-    (void)dnf;  // ERR_NOT_IMPLEMENTED допустимо (как в DoConnectConfigure)
-    eidolon_probe_socket_->SetSendBufferSize(quic::kMaxOutgoingPacketSize * 20);
+    quic::QuicSocketAddress peer, int rv) {
+  if (rv != net::OK || !eidolon_probe_socket_) {
+    LOG(INFO) << "EIDOLON_DIAG: migrate probe connect failed rv=" << rv;
+    EidolonAbortMigration();
+    return;
+  }
+  eidolon_probe_socket_->SetReceiveBufferSize(net::kQuicSocketReceiveBufferSize);
+  int dnf = eidolon_probe_socket_->SetDoNotFragment();
+  (void)dnf;  // ERR_NOT_IMPLEMENTED допустимо (как в DoConnectConfigure)
+  eidolon_probe_socket_->SetSendBufferSize(quic::kMaxOutgoingPacketSize * 20);
 
-    eidolon_probe_writer_ = std::make_unique<net::QuicChromiumPacketWriter>(
-            eidolon_probe_socket_.get(), task_runner_);
-    eidolon_probe_reader_ = std::make_unique<net::QuicChromiumPacketReader>(
-            std::move(eidolon_probe_socket_), quic_context_->clock(), this,
-            net::kQuicYieldAfterPacketsRead,
-            quic::QuicTime::Delta::FromMilliseconds(
-                    net::kQuicYieldAfterDurationMilliseconds),
-            net_log_);
-    eidolon_probe_reader_->StartReading();
+  eidolon_probe_writer_ = std::make_unique<net::QuicChromiumPacketWriter>(
+      eidolon_probe_socket_.get(), task_runner_);
+  eidolon_probe_reader_ = std::make_unique<net::QuicChromiumPacketReader>(
+      std::move(eidolon_probe_socket_), quic_context_->clock(), this,
+      net::kQuicYieldAfterPacketsRead,
+      quic::QuicTime::Delta::FromMilliseconds(
+          net::kQuicYieldAfterDurationMilliseconds),
+      net_log_);
+  eidolon_probe_reader_->StartReading();
 
-    net::IPEndPoint local;
-    eidolon_probe_reader_->socket()->GetLocalAddress(&local);
-    quic::QuicSocketAddress self = net::ToQuicSocketAddress(local);
+  net::IPEndPoint local;
+  eidolon_probe_reader_->socket()->GetLocalAddress(&local);
+  quic::QuicSocketAddress self = net::ToQuicSocketAddress(local);
 
-    LOG(INFO) << "EIDOLON_DIAG: migrate validating path self=" << self.ToString()
-              << " peer=" << peer.ToString();
-    connection_->ValidatePath(
-            std::make_unique<EidolonMigrationPathContext>(self, peer,
-                                                          eidolon_probe_writer_.get()),
-            std::make_unique<EidolonMigrationResultDelegate>(this),
-            quic::PathValidationReason::kConnectionMigration);
+  LOG(INFO) << "EIDOLON_DIAG: migrate validating path self=" << self.ToString()
+            << " peer=" << peer.ToString();
+  connection_->ValidatePath(
+      std::make_unique<EidolonMigrationPathContext>(self, peer,
+                                                    eidolon_probe_writer_.get()),
+      std::make_unique<EidolonMigrationResultDelegate>(this),
+      quic::PathValidationReason::kConnectionMigration);
 }
 
 void net::DedicatedWebTransportHttp3Client::EidolonCommitMigration(
-        std::unique_ptr<quic::QuicPathValidationContext> context) {
-    if (!eidolon_probe_writer_ || !eidolon_probe_reader_) {
-        LOG(INFO) << "EIDOLON_DIAG: migrate commit without probe, aborting";
-        EidolonAbortMigration();
-        return;
-    }
-    quic::QuicSocketAddress self = context->self_address();
-    quic::QuicSocketAddress peer = context->peer_address();
-    // M.2 (Фаза 5) — CID rotation на миграции: фиксируем серверный CID ДО переноса,
-    // чтобы подтвердить его смену ПОСЛЕ. quiche в MigratePath() сам зовёт
-    // UpdateConnectionIdsOnMigration() и берёт запасной CID (сервер выдаёт их по
-    // active_connection_id_limit, дефолт 2 → запас есть) — анти-корреляция пути на
-    // проводе. Нам тут править нечего, только проверяем и логируем.
-    quic::QuicConnectionId cid_before = connection_->connection_id();
-    // Write-ошибки нового пути обрабатываем мы (как и для исходного writer).
-    eidolon_probe_writer_->set_delegate(this);
-    bool ok = connection_->MigratePath(self, peer, eidolon_probe_writer_.release(),
-            /*owns_writer=*/true);
-    LOG(INFO) << "EIDOLON_DIAG: migrate MigratePath ok=" << ok;
-    if (!ok) {
-        EidolonAbortMigration();
-        return;
-    }
-    // Старый reader (и его сокет) уничтожается — трафик идёт с нового сокета.
-    packet_reader_ = std::move(eidolon_probe_reader_);
+    std::unique_ptr<quic::QuicPathValidationContext> context) {
+  if (!eidolon_probe_writer_ || !eidolon_probe_reader_) {
+    LOG(INFO) << "EIDOLON_DIAG: migrate commit without probe, aborting";
+    EidolonAbortMigration();
+    return;
+  }
+  quic::QuicSocketAddress self = context->self_address();
+  quic::QuicSocketAddress peer = context->peer_address();
+  // M.2 (Фаза 5) — CID rotation на миграции: фиксируем серверный CID ДО переноса,
+  // чтобы подтвердить его смену ПОСЛЕ. quiche в MigratePath() сам зовёт
+  // UpdateConnectionIdsOnMigration() и берёт запасной CID (сервер выдаёт их по
+  // active_connection_id_limit, дефолт 2 → запас есть) — анти-корреляция пути на
+  // проводе. Нам тут править нечего, только проверяем и логируем.
+  quic::QuicConnectionId cid_before = connection_->connection_id();
+  // Write-ошибки нового пути обрабатываем мы (как и для исходного writer).
+  eidolon_probe_writer_->set_delegate(this);
+  bool ok = connection_->MigratePath(self, peer, eidolon_probe_writer_.release(),
+                                     /*owns_writer=*/true);
+  LOG(INFO) << "EIDOLON_DIAG: migrate MigratePath ok=" << ok;
+  if (!ok) {
+    EidolonAbortMigration();
+    return;
+  }
+  // Старый reader (и его сокет) уничтожается — трафик идёт с нового сокета.
+  packet_reader_ = std::move(eidolon_probe_reader_);
 
-    quic::QuicConnectionId cid_after = connection_->connection_id();
-    LOG(INFO) << "EIDOLON_DIAG: M.2 CID on migration before=" << cid_before
-              << " after=" << cid_after
-              << (cid_before == cid_after ? " (NOT rotated — нет запасного CID?)"
-                                          : " (rotated OK)");
+  quic::QuicConnectionId cid_after = connection_->connection_id();
+  LOG(INFO) << "EIDOLON_DIAG: M.2 CID on migration before=" << cid_before
+            << " after=" << cid_after
+            << (cid_before == cid_after ? " (NOT rotated — нет запасного CID?)"
+                                        : " (rotated OK)");
 
-    // M.1 (Фаза 5) — проактивный сброс MTU на свежем пути. После Wi-Fi→сота старый
-    // (возможно подросший DPLPMTUD до ~1400) размер пакета черно-дырит на меньшем MTU
-    // соты, пока blackhole-детектор не откатит — это вспышка потерь «толстых» пакетов.
-    // Сразу ужимаем до безопасного 1200, затем ре-запускаем DPLPMTUD (growth-пробинг),
-    // чтобы на новом пути снова найти оптимум. SetMaxPacketLength — публичный; ре-арм
-    // дискавери — через патч-метод (SetMtuDiscoveryTarget приватный в quiche).
-    connection_->SetMaxPacketLength(kEidolonMigrationSafeMtu);
-    connection_->EidolonRestartMtuDiscovery();
-    LOG(INFO) << "EIDOLON_DIAG: M.1 MTU reset to " << kEidolonMigrationSafeMtu
-              << " + DPLPMTUD re-probe armed after migration";
+  // M.1 (Фаза 5) — проактивный сброс MTU на свежем пути. После Wi-Fi→сота старый
+  // (возможно подросший DPLPMTUD до ~1400) размер пакета черно-дырит на меньшем MTU
+  // соты, пока blackhole-детектор не откатит — это вспышка потерь «толстых» пакетов.
+  // Сразу ужимаем до безопасного 1200, затем ре-запускаем DPLPMTUD (growth-пробинг),
+  // чтобы на новом пути снова найти оптимум. SetMaxPacketLength — публичный; ре-арм
+  // дискавери — через патч-метод (SetMtuDiscoveryTarget приватный в quiche).
+  connection_->SetMaxPacketLength(kEidolonMigrationSafeMtu);
+  connection_->EidolonRestartMtuDiscovery();
+  LOG(INFO) << "EIDOLON_DIAG: M.1 MTU reset to " << kEidolonMigrationSafeMtu
+            << " + DPLPMTUD re-probe armed after migration";
 }
 
 // P5.4 (Фаза 5) — включить TLS-резумпцию: подключить общий персистентный
@@ -3791,8 +3835,8 @@ void net::DedicatedWebTransportHttp3Client::EidolonCommitMigration(
 // а реализация тут (тот же TU, доступ к file-local кэшу). set_session_cache просто
 // меняет shared_ptr; TlsClientHandshaker читает его на старте handshake.
 void net::DedicatedWebTransportHttp3Client::EidolonEnableResumption() {
-    crypto_config_.set_session_cache(EidolonSharedSessionCacheRef());
-    LOG(INFO) << "EIDOLON_DIAG: P5.4 shared session-cache attached (resumption/0-RTT)";
+  crypto_config_.set_session_cache(EidolonSharedSessionCacheRef());
+  LOG(INFO) << "EIDOLON_DIAG: P5.4 shared session-cache attached (resumption/0-RTT)";
 }
 
 // M.1 (Фаза 5) — ре-запуск DPLPMTUD после миграции. SetMtuDiscoveryTarget приватен в
@@ -3801,13 +3845,13 @@ void net::DedicatedWebTransportHttp3Client::EidolonEnableResumption() {
 // Enable(long_term_mtu_, target) заново взводит mtu_discoverer_; дальше MaybeSetMtuAlarm
 // на отправках пакетов сам гонит growth-пробинг до нового оптимума на свежем пути.
 void quic::QuicConnection::EidolonRestartMtuDiscovery() {
-    SetMtuDiscoveryTarget(quic::kMtuDiscoveryTargetPacketSizeHigh);
+  SetMtuDiscoveryTarget(quic::kMtuDiscoveryTargetPacketSizeHigh);
 }
 
 void net::DedicatedWebTransportHttp3Client::EidolonAbortMigration() {
-    eidolon_probe_reader_.reset();
-    eidolon_probe_writer_.reset();
-    eidolon_probe_socket_.reset();
+  eidolon_probe_reader_.reset();
+  eidolon_probe_writer_.reset();
+  eidolon_probe_socket_.reset();
 }
 
 // -------------------------------------------------------------------------
@@ -3844,38 +3888,38 @@ extern "C++" {
 namespace {
 
 // GREASE (RFC 8701): оба байта равны и младший ниббл == 0xa.
-    inline bool EidolonJA4IsGREASE(uint16_t v) {
-        return (v >> 8) == (v & 0xff) && (v & 0x0f) == 0x0a;
-    }
+inline bool EidolonJA4IsGREASE(uint16_t v) {
+    return (v >> 8) == (v & 0xff) && (v & 0x0f) == 0x0a;
+}
 
-    inline uint16_t EidolonJA4BE16(const uint8_t* p) {
-        return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
-    }
+inline uint16_t EidolonJA4BE16(const uint8_t* p) {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
 
 // hex4: uint16 как "%04x" (строчный, 4 цифры) — как fmt.Sprintf("%04x") в Go.
-    std::string EidolonJA4Hex4(uint16_t v) {
-        static const char kHex[] = "0123456789abcdef";
-        char b[4] = { kHex[(v >> 12) & 0xf], kHex[(v >> 8) & 0xf],
-                      kHex[(v >> 4) & 0xf], kHex[v & 0xf] };
-        return std::string(b, 4);
-    }
+std::string EidolonJA4Hex4(uint16_t v) {
+    static const char kHex[] = "0123456789abcdef";
+    char b[4] = { kHex[(v >> 12) & 0xf], kHex[(v >> 8) & 0xf],
+                  kHex[(v >> 4) & 0xf], kHex[v & 0xf] };
+    return std::string(b, 4);
+}
 
 // hash12: первые 12 hex-символов SHA-256(s), строчные (hex.EncodeToString(h[:])[:12]).
-    std::string EidolonJA4Hash12(const std::string& s) {
-        uint8_t d[SHA256_DIGEST_LENGTH];
-        SHA256(reinterpret_cast<const uint8_t*>(s.data()), s.size(), d);
-        static const char kHex[] = "0123456789abcdef";
-        std::string out;
-        out.reserve(12);
-        for (int i = 0; i < 6; i++) {  // 6 байт = 12 hex
-            out.push_back(kHex[d[i] >> 4]);
-            out.push_back(kHex[d[i] & 0xf]);
-        }
-        return out;
+std::string EidolonJA4Hash12(const std::string& s) {
+    uint8_t d[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const uint8_t*>(s.data()), s.size(), d);
+    static const char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(12);
+    for (int i = 0; i < 6; i++) {  // 6 байт = 12 hex
+        out.push_back(kHex[d[i] >> 4]);
+        out.push_back(kHex[d[i] & 0xf]);
     }
+    return out;
+}
 
 // count2: min(n,99), "%02d" (Go count2).
-    std::string EidolonJA4Count2(size_t n) {
+std::string EidolonJA4Count2(size_t n) {
     if (n > 99) n = 99;
     char b[2] = { static_cast<char>('0' + n / 10), static_cast<char>('0' + n % 10) };
     return std::string(b, 2);
@@ -4012,7 +4056,7 @@ std::string EidolonJA4Compute(const SSL_CLIENT_HELLO* ch, char transport) {
 
     // JA4_b: sha256[:12] отсортированных ciphers; пусто => "000000000000".
     std::string b = ciphers.empty() ? std::string("000000000000")
-                                    : EidolonJA4Hash12(EidolonJA4SortedHex(ciphers));
+                                     : EidolonJA4Hash12(EidolonJA4SortedHex(ciphers));
 
     // JA4_c: sha256[:12] от sorted(exts \ {SNI,ALPN}) + "_" + sigalgs в порядке.
     std::vector<uint16_t> cExts;
@@ -4339,10 +4383,10 @@ EIDOLON_EXPORT EidolonHandle eidolon_dial_moqt(const char* host, uint16_t port, 
 
     LOG(INFO) << "EIDOLON_DIAG: eidolon_dial_moqt posting MoQTDialHelper::Start to io-thread";
     g_io_thread->task_runner()->PostTask(FROM_HERE, base::BindOnce([](
-                                                                           EidolonSession* sess, std::string ip_str, std::string sni_str, uint16_t port_num, std::vector<uint8_t> tok, base::WaitableEvent* event, net::handles::NetworkHandle net_handle) {
-                                                                       MoQTDialHelper::Start(sess, ip_str, sni_str, port_num, tok, event, net_handle);
-                                                                   }, session.get(), target_ip, target_sni, port, token_vec, &connect_event,
-                                                                   static_cast<net::handles::NetworkHandle>(network_handle)));
+            EidolonSession* sess, std::string ip_str, std::string sni_str, uint16_t port_num, std::vector<uint8_t> tok, base::WaitableEvent* event, net::handles::NetworkHandle net_handle) {
+        MoQTDialHelper::Start(sess, ip_str, sni_str, port_num, tok, event, net_handle);
+    }, session.get(), target_ip, target_sni, port, token_vec, &connect_event,
+       static_cast<net::handles::NetworkHandle>(network_handle)));
 
     LOG(INFO) << "EIDOLON_DIAG: eidolon_dial_moqt waiting on connect_event";
     connect_event.Wait();
@@ -4444,37 +4488,37 @@ g_io_thread->task_runner()->PostTask(FROM_HERE, base::BindOnce([](
 //    forward-error-corrected by design (NACK-канала нет — FEC заменяет ретрансмит).
 // Fire-and-forget: без WaitableEvent, как eidolon_migrate.
 EIDOLON_EXPORT void eidolon_set_power_state(EidolonHandle handle, int state) {
-if (!handle || !g_io_thread) return;
-auto* session = static_cast<EidolonSession*>(handle);
-g_io_thread->task_runner()->PostTask(FROM_HERE, base::BindOnce([](
-        EidolonSession* s, int st) {
-    if (s->is_closed_ || !s->is_moqt_ || !s->wt_client_ || !s->wt_client_->session())
-        return;
-    auto* wt = static_cast<quic::WebTransportHttp3*>(s->wt_client_->session());
-    quic::QuicSpdySession* qs = wt->eidolon_quic_session();
-    quic::QuicConnection* conn = qs ? qs->connection() : nullptr;
-    if (!conn || !conn->connected()) return;
+    if (!handle || !g_io_thread) return;
+    auto* session = static_cast<EidolonSession*>(handle);
+    g_io_thread->task_runner()->PostTask(FROM_HERE, base::BindOnce([](
+            EidolonSession* s, int st) {
+        if (s->is_closed_ || !s->is_moqt_ || !s->wt_client_ || !s->wt_client_->session())
+            return;
+        auto* wt = static_cast<quic::WebTransportHttp3*>(s->wt_client_->session());
+        quic::QuicSpdySession* qs = wt->eidolon_quic_session();
+        quic::QuicConnection* conn = qs ? qs->connection() : nullptr;
+        if (!conn || !conn->connected()) return;
 
-    int interval_ms = kEidolonKeepAliveActiveMs;
-    const char* name = "active";
-    if (st == kEidolonPowerBackground) {
-        interval_ms = kEidolonKeepAliveBackgroundMs; name = "background";
-    } else if (st == kEidolonPowerDoze) {
-        interval_ms = kEidolonKeepAliveDozeMs; name = "doze";
-    }
-    conn->set_keep_alive_ping_timeout(
-            quic::QuicTime::Delta::FromMilliseconds(interval_ms));
+        int interval_ms = kEidolonKeepAliveActiveMs;
+        const char* name = "active";
+        if (st == kEidolonPowerBackground) {
+            interval_ms = kEidolonKeepAliveBackgroundMs; name = "background";
+        } else if (st == kEidolonPowerDoze) {
+            interval_ms = kEidolonKeepAliveDozeMs; name = "doze";
+        }
+        conn->set_keep_alive_ping_timeout(
+                quic::QuicTime::Delta::FromMilliseconds(interval_ms));
 
-    // Пробуждение (любой переход В active): немедленный health-check пути.
-    bool waking = (st == kEidolonPowerActive) && (s->power_state_ != kEidolonPowerActive);
-    if (waking) {
-        conn->SendPing();
-        LOG(INFO) << "EIDOLON_DIAG: P5.3 wake resync — high-prio PING sent";
-    }
-    s->power_state_ = st;
-    LOG(INFO) << "EIDOLON_DIAG: P5.1 power state=" << name
-              << " keep-alive=" << interval_ms << "ms";
-}, session, state));
+        // Пробуждение (любой переход В active): немедленный health-check пути.
+        bool waking = (st == kEidolonPowerActive) && (s->power_state_ != kEidolonPowerActive);
+        if (waking) {
+            conn->SendPing();
+            LOG(INFO) << "EIDOLON_DIAG: P5.3 wake resync — high-prio PING sent";
+        }
+        s->power_state_ = st;
+        LOG(INFO) << "EIDOLON_DIAG: P5.1 power state=" << name
+                  << " keep-alive=" << interval_ms << "ms";
+    }, session, state));
 }
 
 // Фаза 4 FC-3 — снимок congestion-состояния несущей QUIC-сессии под WebTransport
@@ -4488,45 +4532,45 @@ g_io_thread->task_runner()->PostTask(FROM_HERE, base::BindOnce([](
 // GetBytesInFlight()/GetRttStats()->smoothed_rtt(); GetStats().packets_lost.
 // ECN-CE: cs.num_ecn_marks_received.ce (QuicEcnCounts, quiche quic_types.h).
 EIDOLON_EXPORT int eidolon_get_stats(EidolonHandle handle, EidolonStats* out) {
-if (!handle || !out) return -1;
-auto* session = static_cast<EidolonSession*>(handle);
-int result = -1;
-*out = EidolonStats{};
-base::WaitableEvent event(base::WaitableEvent::ResetPolicy::MANUAL, base::WaitableEvent::InitialState::NOT_SIGNALED);
+    if (!handle || !out) return -1;
+    auto* session = static_cast<EidolonSession*>(handle);
+    int result = -1;
+    *out = EidolonStats{};
+    base::WaitableEvent event(base::WaitableEvent::ResetPolicy::MANUAL, base::WaitableEvent::InitialState::NOT_SIGNALED);
 
-g_io_thread->task_runner()->PostTask(FROM_HERE, base::BindOnce([](
-        EidolonSession* s, EidolonStats* o, int* res, base::WaitableEvent* ev) {
-    if (s->is_moqt_ && s->wt_client_ && s->wt_client_->session()) {
-        auto* wt = static_cast<quic::WebTransportHttp3*>(s->wt_client_->session());
-        quic::QuicSpdySession* qs = wt->eidolon_quic_session();
-        quic::QuicConnection* conn = qs ? qs->connection() : nullptr;
-        if (conn) {
-            const quic::QuicConnectionStats& cs = conn->GetStats();
-            const quic::QuicSentPacketManager& spm = conn->sent_packet_manager();
-            int64_t bw = spm.BandwidthEstimate().ToBytesPerSecond();
-            if (bw > 0) o->bandwidth_bps = static_cast<uint64_t>(bw);
-            o->cwnd_bytes = static_cast<uint64_t>(spm.GetCongestionWindowInBytes());
-            o->inflight_bytes = static_cast<uint64_t>(spm.GetBytesInFlight());
-            const quic::RttStats* rtt = spm.GetRttStats();
-            if (rtt) {
-                int64_t us = rtt->smoothed_rtt().ToMicroseconds();
-                if (us > 0) o->smoothed_rtt_us = static_cast<uint64_t>(us);
+    g_io_thread->task_runner()->PostTask(FROM_HERE, base::BindOnce([](
+            EidolonSession* s, EidolonStats* o, int* res, base::WaitableEvent* ev) {
+        if (s->is_moqt_ && s->wt_client_ && s->wt_client_->session()) {
+            auto* wt = static_cast<quic::WebTransportHttp3*>(s->wt_client_->session());
+            quic::QuicSpdySession* qs = wt->eidolon_quic_session();
+            quic::QuicConnection* conn = qs ? qs->connection() : nullptr;
+            if (conn) {
+                const quic::QuicConnectionStats& cs = conn->GetStats();
+                const quic::QuicSentPacketManager& spm = conn->sent_packet_manager();
+                int64_t bw = spm.BandwidthEstimate().ToBytesPerSecond();
+                if (bw > 0) o->bandwidth_bps = static_cast<uint64_t>(bw);
+                o->cwnd_bytes = static_cast<uint64_t>(spm.GetCongestionWindowInBytes());
+                o->inflight_bytes = static_cast<uint64_t>(spm.GetBytesInFlight());
+                const quic::RttStats* rtt = spm.GetRttStats();
+                if (rtt) {
+                    int64_t us = rtt->smoothed_rtt().ToMicroseconds();
+                    if (us > 0) o->smoothed_rtt_us = static_cast<uint64_t>(us);
+                }
+                o->packets_lost = static_cast<uint64_t>(cs.packets_lost);
+                // ECN-CE: кумулятивно получено CE-марок несущей (ранний сигнал
+                // затора для AIMD-отступления spare в flowctl, до роста loss).
+                o->ecn_ce = static_cast<uint64_t>(cs.num_ecn_marks_received.ce);
+                // DPLPMTUD: макс. payload WT-датаграммы (quiche учёл path-MTU
+                // несущей QUIC + WT-оверхед) — бюджет кадра для датаграм-lane в Go.
+                o->max_datagram = static_cast<uint64_t>(wt->GetMaxDatagramSize());
+                *res = 0;
             }
-            o->packets_lost = static_cast<uint64_t>(cs.packets_lost);
-            // ECN-CE: кумулятивно получено CE-марок несущей (ранний сигнал
-            // затора для AIMD-отступления spare в flowctl, до роста loss).
-            o->ecn_ce = static_cast<uint64_t>(cs.num_ecn_marks_received.ce);
-            // DPLPMTUD: макс. payload WT-датаграммы (quiche учёл path-MTU
-            // несущей QUIC + WT-оверхед) — бюджет кадра для датаграм-lane в Go.
-            o->max_datagram = static_cast<uint64_t>(wt->GetMaxDatagramSize());
-            *res = 0;
         }
-    }
-    ev->Signal();
-}, session, out, &result, &event));
+        ev->Signal();
+    }, session, out, &result, &event));
 
-event.Wait();
-return result;
+    event.Wait();
+    return result;
 }
 
 EIDOLON_EXPORT EidolonHandle eidolon_listen_quic(const char* host, uint16_t port, const uint8_t* secret, size_t secret_len, uintptr_t cb_port) {
