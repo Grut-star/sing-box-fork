@@ -33,6 +33,17 @@ EIDOLON_EXPORT EidolonHandle eidolon_dial_quic(const char* host, uint16_t port, 
 // QUIC-сокет привязывается к ней в обход VpnService-TUN (0 = kInvalidNetworkHandle).
 EIDOLON_EXPORT EidolonHandle eidolon_dial_moqt(const char* host, uint16_t port, const uint8_t* token, size_t token_len, uintptr_t data_fd, uintptr_t datagram_fd, int64_t network_handle);
 
+// Multi-stream (EIDOLON_MULTISTREAM) — per-flow reliable streams внутри ОДНОЙ MoQT-сессии.
+// Каждый inner-flow получает свой subgroup на треках "u"/"d" (= отдельный QUIC-стрим,
+// без HoL между потоками; см. MULTISTREAM_BUILD_SPEC.md). eidolon_open_stream открывает
+// новый subgroup, создаёт socketpair (native держит свой конец, качает его <-> subgroup)
+// и ВОЗВРАЩАЕТ Go-конец fd (>=0) или -1 при ошибке. Go оборачивает fd в net.Conn (свой
+// per-stream AEAD + заголовок назначения — содержимое прозрачно для нативки). Закрытие
+// fd со стороны Go (или eidolon_close_stream) шлёт FIN по subgroup и освобождает канал.
+// No-op/-1 для не-MoQT/закрытых сессий. Только MoQT-несущая.
+EIDOLON_EXPORT intptr_t eidolon_open_stream(EidolonHandle handle);
+EIDOLON_EXPORT void     eidolon_close_stream(EidolonHandle handle, uintptr_t go_fd);
+
 // Экспорт TLS-ключа (RFC 5705) для нашего внутреннего AEAD
 EIDOLON_EXPORT int eidolon_export_key(EidolonHandle handle, uint8_t* out_key, size_t key_len);
 

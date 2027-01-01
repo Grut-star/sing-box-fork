@@ -645,6 +645,25 @@ struct EidolonSession {
     std::vector<std::string> pending_dgram_writes_;              // кадры [len:2][payload] в Go-FD
     std::string dgram_read_buf_;                                 // недособранный кадр со стороны Go
 
+    // --- Multi-stream (EIDOLON_MULTISTREAM): per-flow reliable subgroups ---
+    // Каждый eidolon_open_stream => новый subgroup (>=1) на треке "u"/"d" + свой socketpair
+    // к Go. subgroup 0 = существующий data_fd_ (дефолтный одно-streamовый путь, не трогаем).
+    // Всё на g_io_thread, только POSIX (как датаграм-lane; цели деплоя — Android/Linux).
+#if BUILDFLAG(IS_POSIX)
+    struct FlowChannel {
+        uint64_t subgroup = 0;
+        uintptr_t native_fd = 0;                                 // наш конец socketpair (качаем <-> subgroup)
+        uintptr_t go_fd = 0;                                     // конец, отданный Go (для close-by-fd)
+        std::unique_ptr<base::FileDescriptorWatcher::Controller> read_ctl;
+        std::unique_ptr<base::FileDescriptorWatcher::Controller> write_ctl;
+        std::vector<std::string> pending_writes;                 // нисходящие байты subgroup'а -> native_fd
+        bool read_paused = false;
+        bool closing = false;                                    // teardown идемпотентен + отложен
+    };
+    std::map<uint64_t /*subgroup*/, std::unique_ptr<FlowChannel>> flows_;
+    uint64_t next_flow_subgroup_ = 1;                            // 0 зарезервирован под data_fd_
+#endif
+
     // Инструменты асинхронного I/O
     scoped_refptr<net::IOBufferWithSize> read_buf_;
 
@@ -1071,20 +1090,44 @@ struct EidolonSession {
 
     // Снять backpressure восходящего потока: заново встать на чтение FD.
     void ResumeMoqtUpstream() {
-        if (is_closed_ || !moqt_upstream_paused_) return;
-        moqt_upstream_paused_ = false;
+        if (is_closed_) return;
 #if BUILDFLAG(IS_POSIX)
-        if (!fd_read_controller_) {
-            fd_read_controller_ = base::FileDescriptorWatcher::WatchReadable(
-                    static_cast<int>(data_fd_),
-                    base::BindRepeating(&EidolonSession::OnFdReadable, base::Unretained(this)));
+        if (moqt_upstream_paused_) {
+            moqt_upstream_paused_ = false;
+            if (!fd_read_controller_) {
+                fd_read_controller_ = base::FileDescriptorWatcher::WatchReadable(
+                        static_cast<int>(data_fd_),
+                        base::BindRepeating(&EidolonSession::OnFdReadable, base::Unretained(this)));
+            }
         }
+        // Multi-stream: aggregate-окно упало ниже low-wm -> снова слушаем паузнутые per-flow FD.
+        for (auto& entry : flows_) {
+            FlowChannel* fc = entry.second.get();
+            if (fc && fc->read_paused && !fc->read_ctl && !fc->closing) {
+                fc->read_paused = false;
+                const uint64_t subgroup = entry.first;
+                fc->read_ctl = base::FileDescriptorWatcher::WatchReadable(
+                        static_cast<int>(fc->native_fd),
+                        base::BindRepeating(&EidolonSession::OnFlowReadable,
+                                            base::Unretained(this), subgroup));
+            }
+        }
+#else
+        moqt_upstream_paused_ = false;
 #endif
     }
 
     // Восходящее: добавить байты как объект + применить backpressure по watermark.
-    void PublishUpstreamBytes(std::string_view data);  // тело после EidolonTrackPublisher
+    void PublishUpstreamBytes(std::string_view data);                    // subgroup 0, тело после EidolonTrackPublisher
+    void PublishUpstreamBytes(uint64_t subgroup, std::string_view data); // multi-stream, тело там же
     void CloseUpstream();                              // тело после EidolonTrackPublisher
+#if BUILDFLAG(IS_POSIX)
+    // Multi-stream per-flow teardown — трогают publisher -> определены после EidolonTrackPublisher.
+    // FD-watcher'ы снимаются синхронно (безопасно из их же колбэка — как fd_read_controller_
+    // в Close() по "UPLINK_FD_EOF"); отложение нужно лишь MoQT/QUIC-объектам сессии, не здесь.
+    void CloseFlowStream(uint64_t subgroup);   // FIN subgroup + reset watcher'ов + close(fd) + erase
+    void CloseFlowByGoFd(uintptr_t go_fd);     // маппинг go_fd -> subgroup -> CloseFlowStream
+#endif
 
     // --- MoQT datagram-lane (Фаза 4), всё на g_io_thread, только POSIX ---
     // Запуск слежения за датаграм-FD от Go (кадры [len:2 BE][payload]).
@@ -1143,6 +1186,90 @@ struct EidolonSession {
 #endif
     }
 
+#if BUILDFLAG(IS_POSIX)
+    // --- Multi-stream per-flow reliable pump (g_io_thread, POSIX) ---
+    // Регистрирует новый per-flow канал (native_fd = наш конец socketpair). Вызывается на
+    // g_io_thread (постится из eidolon_open_stream). go_fd хранится только для close-by-fd.
+    void RegisterFlowStream(uintptr_t native_fd, uintptr_t go_fd) {
+        if (is_closed_) { close(static_cast<int>(native_fd)); return; }
+        int flags = fcntl(static_cast<int>(native_fd), F_GETFL, 0);
+        if (flags >= 0) fcntl(static_cast<int>(native_fd), F_SETFL, flags | O_NONBLOCK);
+        const uint64_t subgroup = next_flow_subgroup_++;
+        auto fc = std::make_unique<FlowChannel>();
+        fc->subgroup = subgroup;
+        fc->native_fd = native_fd;
+        fc->go_fd = go_fd;
+        fc->read_ctl = base::FileDescriptorWatcher::WatchReadable(
+                static_cast<int>(native_fd),
+                base::BindRepeating(&EidolonSession::OnFlowReadable, base::Unretained(this), subgroup));
+        flows_[subgroup] = std::move(fc);
+        LOG(INFO) << "EIDOLON_DIAG: multistream RegisterFlowStream subgroup=" << subgroup
+                  << " native_fd=" << native_fd << " flows=" << flows_.size();
+    }
+
+    // native_fd читаем -> публикуем как объекты subgroup'а (upstream). EOF/ошибка -> FIN+teardown.
+    void OnFlowReadable(uint64_t subgroup) {
+        if (is_closed_) return;
+        auto it = flows_.find(subgroup);
+        if (it == flows_.end() || it->second->closing) return;
+        FlowChannel* fc = it->second.get();
+        std::vector<uint8_t> buf(262144);  // 256 KiB, как основной upstream-путь
+        ssize_t n = HANDLE_EINTR(read(static_cast<int>(fc->native_fd), buf.data(), buf.size()));
+        bool is_eagain = (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+        if (n > 0) {
+            PublishUpstreamBytes(subgroup,
+                    std::string_view(reinterpret_cast<char*>(buf.data()), static_cast<size_t>(n)));
+        } else if (n == 0 || (n < 0 && !is_eagain)) {
+            CloseFlowStream(subgroup);  // Go закрыл свой конец -> FIN subgroup + освобождаем
+        }
+        // is_eagain: ждём следующего события watcher'а.
+    }
+
+    // Нисходящее: объект subgroup'а -> очередь записи в native_fd.
+    void EnqueueFlowWrite(uint64_t subgroup, absl::string_view data) {
+        if (is_closed_ || data.empty()) return;
+        auto it = flows_.find(subgroup);
+        if (it == flows_.end() || it->second->closing) return;  // нет/закрывается -> дроп
+        it->second->pending_writes.push_back(std::string(data));
+        TryWriteFlowFd(subgroup);
+    }
+
+    void TryWriteFlowFd(uint64_t subgroup) {
+        if (is_closed_) return;
+        auto it = flows_.find(subgroup);
+        if (it == flows_.end() || it->second->closing) return;
+        FlowChannel* fc = it->second.get();
+        while (!fc->pending_writes.empty()) {
+            auto& chunk = fc->pending_writes.front();
+            ssize_t written = HANDLE_EINTR(write(static_cast<int>(fc->native_fd), chunk.data(), chunk.size()));
+            bool is_eagain = (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+            if (written > 0) {
+                if (static_cast<size_t>(written) == chunk.size()) {
+                    fc->pending_writes.erase(fc->pending_writes.begin());
+                } else {
+                    chunk = chunk.substr(written);
+                    break;  // ядро перегружено — ждём готовности FD
+                }
+            } else if (written < 0 && is_eagain) {
+                break;
+            } else {
+                CloseFlowStream(subgroup);  // native_fd мёртв (Go ушёл) -> закрываем этот flow
+                return;
+            }
+        }
+        if (!fc->pending_writes.empty()) {
+            if (!fc->write_ctl) {
+                fc->write_ctl = base::FileDescriptorWatcher::WatchWritable(
+                        static_cast<int>(fc->native_fd),
+                        base::BindRepeating(&EidolonSession::TryWriteFlowFd,
+                                            base::Unretained(this), subgroup));
+            }
+        } else {
+            fc->write_ctl.reset();
+        }
+    }
+#endif  // BUILDFLAG(IS_POSIX)
+
     void Close(const char* reason = "?") {
         // ДИАГНОСТИКА (reliable-lane teardown): кто и почему рвёт сессию, и в каком
         // порядке относительно "MoQT terminated". Логируем КАЖДУЮ попытку (включая
@@ -1167,6 +1294,20 @@ struct EidolonSession {
             close(static_cast<int>(datagram_fd_));
             datagram_fd_ = 0;
         }
+        // Multi-stream: рвём все per-flow каналы (watcher'ы + native-концы socketpair).
+        // Сессия закрывается целиком -> carrier всё равно FIN'ит все subgroup'ы, отдельный
+        // CloseStream здесь не нужен. Контроллеры живут на этом же потоке, reset безопасен.
+        for (auto& entry : flows_) {
+            FlowChannel* fc = entry.second.get();
+            if (!fc) continue;
+            fc->read_ctl.reset();
+            fc->write_ctl.reset();
+            if (fc->native_fd != 0) {
+                close(static_cast<int>(fc->native_fd));
+                fc->native_fd = 0;
+            }
+        }
+        flows_.clear();
 #elif BUILDFLAG(IS_WIN)
         socket_watcher_.StopWatching();
         if (socket_event_ != INVALID_HANDLE_VALUE) {
@@ -1573,10 +1714,17 @@ public:
     }
     void OnCanAckObjects(moqt::MoqtObjectAckFunction) override {}
     void OnObjectFragment(const moqt::FullTrackName& /*ftn*/,
-                          const moqt::PublishedObjectMetadata& /*metadata*/,
+                          const moqt::PublishedObjectMetadata& metadata,
                           absl::string_view object, uint64_t /*offset*/) override {
-        // Один subgroup -> фрагменты приходят по порядку; конкатенация = байтопоток.
-        EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: client downstream OnObjectFragment size=" << object.size();
+        // Multi-stream demux: каждый subgroup = отдельный inner-flow на своём QUIC-стриме.
+        // В пределах subgroup'а фрагменты приходят по порядку => конкатенация = байтопоток.
+        // subgroup 0 (или отсутствует) = основной одно-streamовый путь -> data_fd_.
+        const uint64_t sg = metadata.subgroup.value_or(0);
+        EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: client downstream OnObjectFragment size=" << object.size()
+                            << " subgroup=" << sg;
+#if BUILDFLAG(IS_POSIX)
+        if (sg != 0) { sess_->EnqueueFlowWrite(sg, object); return; }
+#endif
         sess_->EnqueueFdWrite(object);
     }
     void OnPublishDone(moqt::FullTrackName) override { sess_->Close("DOWNLINK_PUBLISH_DONE"); }
@@ -1748,6 +1896,59 @@ void EidolonSession::PublishUpstreamBytes(std::string_view data) {
 void EidolonSession::CloseUpstream() {
     if (moqt_local_pub_raw_) moqt_local_pub_raw_->CloseStream();
 }
+
+// Multi-stream: публикация байтов в объекты заданного subgroup'а (отдельный QUIC-стрим).
+// Семантика идентична основному PublishUpstreamBytes, но AddBytes адресует subgroup, а
+// backpressure паузит FD именно ЭТОГО flow (window aggregate по всем subgroup'ам).
+void EidolonSession::PublishUpstreamBytes(uint64_t subgroup, std::string_view data) {
+if (!moqt_local_pub_raw_) return;
+if (subgroup == 0) { PublishUpstreamBytes(data); return; }  // subgroup 0 = основной путь
+if (client_moqt_conn_) {
+quic::QuicConnection::ScopedPacketFlusher flusher(client_moqt_conn_);
+moqt_local_pub_raw_->AddBytes(subgroup, data);
+} else {
+moqt_local_pub_raw_->AddBytes(subgroup, data);
+}
+#if BUILDFLAG(IS_POSIX)
+if (moqt_local_pub_raw_->BytesInWindow() > moqt_local_pub_raw_->HighWatermark()) {
+        auto it = flows_.find(subgroup);
+        if (it != flows_.end() && it->second->read_ctl) {
+            it->second->read_ctl.reset();       // backpressure: пауза чтения ЭТОГО flow-FD
+            it->second->read_paused = true;
+            // ResumeMoqtUpstream() (on_resumable_ продюсера) снимет паузу при падении окна.
+        }
+    }
+#endif
+}
+
+#if BUILDFLAG(IS_POSIX)
+// FIN subgroup'а + синхронный teardown канала. Зовётся с g_io_thread (из OnFlowReadable/
+// TryWriteFlowFd/CloseFlowByGoFd) — НЕ со стека QUIC-ридера, поэтому reset() watcher'ов и
+// CloseStream() безопасны синхронно (как основной upstream из OnFdReadable). Идемпотентно.
+void EidolonSession::CloseFlowStream(uint64_t subgroup) {
+    if (is_closed_) return;
+    auto it = flows_.find(subgroup);
+    if (it == flows_.end() || it->second->closing) return;
+    FlowChannel* fc = it->second.get();
+    fc->closing = true;
+    if (moqt_local_pub_raw_) moqt_local_pub_raw_->CloseStream(subgroup);  // FIN по этому subgroup
+    fc->read_ctl.reset();
+    fc->write_ctl.reset();
+    if (fc->native_fd != 0) { close(static_cast<int>(fc->native_fd)); fc->native_fd = 0; }
+    LOG(INFO) << "EIDOLON_DIAG: multistream CloseFlowStream subgroup=" << subgroup
+              << " remaining=" << (flows_.size() - 1);
+    flows_.erase(it);  // после этого fc невалиден; все вызыватели сразу возвращаются
+}
+
+void EidolonSession::CloseFlowByGoFd(uintptr_t go_fd) {
+    for (auto& entry : flows_) {
+        if (entry.second && entry.second->go_fd == go_fd) {
+            CloseFlowStream(entry.first);
+            return;
+        }
+    }
+}
+#endif  // BUILDFLAG(IS_POSIX)
 
 // Go датаграм-FD -> датаграм-объекты трека. Кадры [len:2 BE][payload]; один
 // кадр = одна датаграмма = один AddDatagram. Неполный хвост остаётся в буфере.
@@ -2891,10 +3092,14 @@ private:
 class EidolonMoqtFlow : public base::RefCountedThreadSafe<EidolonMoqtFlow> {
 public:
     EidolonMoqtFlow(uint16_t cb_port, EidolonTrackPublisher* down_pub, moqt::MoqtSession* session,
-                    std::shared_ptr<std::string> dgram_token = nullptr)
+                    std::shared_ptr<std::string> dgram_token = nullptr, uint64_t subgroup = 0)
             : cb_port_(cb_port), down_pub_(down_pub), session_(session),
-              dgram_token_(std::move(dgram_token)),
+              subgroup_(subgroup), dgram_token_(std::move(dgram_token)),
               read_buf_(base::MakeRefCounted<net::IOBufferWithSize>(262144)) {}
+
+    // [g_quic_thread] Coordinator (upstream visitor) подписывается на закрытие этого flow'а
+    // (cb_port/target закрылся) — чтобы снять subgroup>0 из карты. Для subgroup 0 не зовётся.
+    void SetOnClosed(base::RepeatingCallback<void(uint64_t)> cb) { on_closed_ = std::move(cb); }
 
     // [g_quic_thread] Колбэк после разбора преамбулы (dgram_token готов) -> ранний коннект
     // датаграм-cb_port. Если преамбула уже разобрана к моменту установки — вызываем сразу.
@@ -3035,7 +3240,7 @@ private:
     }
     void OnTCPConnect(int rv) {
         LOG(INFO) << "EIDOLON_DIAG: MoQT server cb_port connect rv=" << rv;
-        if (rv != net::OK) { tcp_socket_.reset(); return; }
+        if (rv != net::OK) { OnCbClosed(); return; }
         tcp_connected_ = true;
         TryFlushTCP();
         PumpTCPToDownstream();
@@ -3055,9 +3260,26 @@ private:
     }
     void OnTCPWriteComplete(int rv) {
         tcp_write_pending_ = false;
-        if (rv <= 0) { tcp_socket_.reset(); return; }
+        if (rv <= 0) { OnCbClosed(); return; }
         tcp_write_buf_.erase(0, static_cast<size_t>(rv));
         TryFlushTCP();
+    }
+    // [g_io_thread] cb_port/target закрылся (EOF/ошибка/коннект не удался). Для subgroup>0
+    // это конец ОДНОГО inner-flow: FIN'им нисходящий subgroup на g_quic_thread и просим
+    // coordinator снять flow из карты. Для subgroup 0 (дефолтный smux-путь) поведение
+    // прежнее: просто освобождаем сокет — весь мультиплекс и "d" закрывает teardown сессии.
+    void OnCbClosed() {
+        if (cb_closed_) return;
+        cb_closed_ = true;
+        tcp_socket_.reset();
+        if (subgroup_ == 0) return;  // default single-stream path — без per-subgroup FIN
+        g_quic_thread->task_runner()->PostTask(
+                FROM_HERE, base::BindOnce(&EidolonMoqtFlow::FinDownstreamOnQuic, base::RetainedRef(this)));
+    }
+    // [g_quic_thread] FIN "d"-subgroup (клиент закроет inner-conn) + убрать flow из карты.
+    void FinDownstreamOnQuic() {
+        if (down_pub_) down_pub_->CloseStream(subgroup_);
+        if (on_closed_) on_closed_.Run(subgroup_);
     }
     // [g_io_thread] Issue a cb_port read if allowed. Gated by three bounds (Round 3 §9):
     //   (1) tcp_read_pending_ — only one Read outstanding at a time;
@@ -3075,13 +3297,13 @@ private:
     }
     void OnTCPRead(int rv) {
         tcp_read_pending_ = false;
-        if (rv <= 0) { tcp_socket_.reset(); return; }
+        if (rv <= 0) { OnCbClosed(); return; }
         feed_inflight_.fetch_add(1);
         // Отдаём порцию в "d"-паблишер на g_quic_thread; больше НЕ ждём round-trip, чтобы
         // читать следующую (Round 3: читаем вперёд до g_feed_pipeline чанков — ниже).
         g_quic_thread->task_runner()->PostTask(
                 FROM_HERE, base::BindOnce([](scoped_refptr<EidolonMoqtFlow> self, std::string d) {
-                    if (self->down_pub_) self->down_pub_->AddBytes(d);
+                    if (self->down_pub_) self->down_pub_->AddBytes(self->subgroup_, d);  // subgroup 0 == AddBytes(d)
                     g_feed_objs.fetch_add(1, std::memory_order_relaxed);
                     g_feed_bytes.fetch_add(d.size(), std::memory_order_relaxed);
                     // ПРОПИХ downstream СРАЗУ (throttle-фикс 2026-12-28): AddBytes синхронно
@@ -3119,6 +3341,9 @@ private:
     uint16_t cb_port_;
     raw_ptr<EidolonTrackPublisher> down_pub_;  // g_quic_thread
     raw_ptr<moqt::MoqtSession> session_;        // g_quic_thread
+    uint64_t subgroup_ = 0;                      // multi-stream: этот flow = этот "u"/"d" subgroup
+    bool cb_closed_ = false;                     // g_io_thread: OnCbClosed идемпотентен
+    base::RepeatingCallback<void(uint64_t)> on_closed_;  // g_quic_thread: coordinator-removal (subgroup>0)
     std::shared_ptr<std::string> dgram_token_;  // peer->session_token: пишем из преамбулы (g_quic_thread)
     base::RepeatingClosure on_preamble_parsed_; // g_quic_thread: триггер раннего коннекта датаграм-cb_port
     scoped_refptr<net::IOBufferWithSize> read_buf_;
@@ -3135,27 +3360,77 @@ private:
     bool tcp_read_pending_ = false;             // g_io_thread: a cb_port Read is outstanding
 };
 
-// Подписчик восходящего трека "u" на сервере -> байты в мост.
+// Подписчик восходящего трека "u" на сервере + multi-stream demux-координатор.
+// Каждый subgroup = отдельный inner-flow (свой cb_port-коннект, свой subgroup на "d").
+// subgroup 0 = primary flow (создан заранее, держит датаграм-handshake) = дефолтный путь.
+// Всё на g_quic_thread (OnObjectFragment/ResumeAll/RemoveFlow/DetachAll там же).
 class EidolonMoqtUpstreamVisitor : public moqt::SubscribeVisitor {
 public:
-    explicit EidolonMoqtUpstreamVisitor(scoped_refptr<EidolonMoqtFlow> flow) : flow_(std::move(flow)) {}
+    EidolonMoqtUpstreamVisitor(scoped_refptr<EidolonMoqtFlow> primary_flow, uint16_t cb_port,
+                               EidolonTrackPublisher* down_pub, moqt::MoqtSession* session)
+            : cb_port_(cb_port), down_pub_(down_pub), session_(session) {
+        flows_[0] = std::move(primary_flow);
+        flows_[0]->SetOnClosed(base::BindRepeating(&EidolonMoqtUpstreamVisitor::RemoveFlow,
+                                                   base::Unretained(this)));
+    }
     void OnReply(const moqt::FullTrackName& ftn,
                  std::variant<moqt::SubscribeOkData, moqt::MoqtRequestErrorInfo> r) override {
         LOG(INFO) << "EIDOLON_DIAG: MoQT server subscribe(u) reply ok="
                   << std::holds_alternative<moqt::SubscribeOkData>(r) << " track=" << ftn.ToString();
     }
     void OnCanAckObjects(moqt::MoqtObjectAckFunction) override {}
-    void OnObjectFragment(const moqt::FullTrackName&, const moqt::PublishedObjectMetadata&,
+    void OnObjectFragment(const moqt::FullTrackName&, const moqt::PublishedObjectMetadata& metadata,
                           absl::string_view object, uint64_t) override {
-        EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: MoQT server upstream OnObjectFragment size=" << object.size();
-        flow_->OnUpstreamBytes(object);
+        const uint64_t sg = metadata.subgroup.value_or(0);  // 0 = дефолтный (одно-streamовый) путь
+        EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: MoQT server upstream OnObjectFragment size="
+                            << object.size() << " subgroup=" << sg;
+        if (EidolonMoqtFlow* f = GetOrCreateFlow(sg)) f->OnUpstreamBytes(object);
     }
-    void OnPublishDone(moqt::FullTrackName) override { flow_->OnUpstreamFin(); }
+    void OnPublishDone(moqt::FullTrackName) override {
+        for (auto& e : flows_) if (e.second) e.second->OnUpstreamFin();
+    }
     void OnMalformedTrack(const moqt::FullTrackName&) override {}
     void OnStreamFin(const moqt::FullTrackName&, moqt::DataStreamIndex) override {}
     void OnStreamReset(const moqt::FullTrackName&, moqt::DataStreamIndex) override {}
+
+    // [g_quic_thread] Окно "d" слилось ниже low-wm -> будим ВСЕ flow'ы дочитать cb_port.
+    void ResumeAll() { for (auto& e : flows_) if (e.second) e.second->ResumeDownstream(); }
+
+    // [g_quic_thread] Сессия уходит: отвязываем все flow'ы и гасим coordinator-колбэк, чтобы
+    // отложенный FinDownstreamOnQuic не дёргал уже уничтожаемый visitor (Unretained).
+    void DetachAll() {
+        for (auto& e : flows_) {
+            if (!e.second) continue;
+            e.second->Detach();
+            e.second->SetOnClosed(base::RepeatingCallback<void(uint64_t)>());
+        }
+    }
+
 private:
-    scoped_refptr<EidolonMoqtFlow> flow_;
+    EidolonMoqtFlow* GetOrCreateFlow(uint64_t sg) {
+        auto it = flows_.find(sg);
+        if (it != flows_.end()) return it->second.get();
+        // Новый inner-flow: свой cb_port-коннект, свой subgroup на "d". Датаграм-токен только
+        // у subgroup 0 (датаграм-lane одна на сессию); у остальных nullptr.
+        auto f = base::MakeRefCounted<EidolonMoqtFlow>(cb_port_, down_pub_.get(), session_.get(),
+                                                       /*dgram_token=*/nullptr, sg);
+        f->SetOnClosed(base::BindRepeating(&EidolonMoqtUpstreamVisitor::RemoveFlow,
+                                           base::Unretained(this)));
+        EidolonMoqtFlow* raw = f.get();
+        flows_[sg] = std::move(f);
+        LOG(INFO) << "EIDOLON_DIAG: MoQT server new upstream subgroup=" << sg
+                  << " flows=" << flows_.size();
+        return raw;
+    }
+    void RemoveFlow(uint64_t sg) {  // g_quic_thread (из FinDownstreamOnQuic)
+        if (sg == 0) return;        // primary flow живёт до конца сессии
+        flows_.erase(sg);
+    }
+
+    uint16_t cb_port_;
+    raw_ptr<EidolonTrackPublisher> down_pub_;  // g_quic_thread
+    raw_ptr<moqt::MoqtSession> session_;        // g_quic_thread
+    std::map<uint64_t, scoped_refptr<EidolonMoqtFlow>> flows_;  // g_quic_thread
 };
 
 // Серверный датаграм-мост (Фаза 4): "ud"-объекты -> датаграм cb_port TCP;
@@ -3713,11 +3988,12 @@ static void ConfigureEidolonMoqtSession(moqt::MoqtSession* session, uint16_t cb_
                     peer_raw->flow = base::MakeRefCounted<EidolonMoqtFlow>(
                             peer_raw->cb_port, peer_raw->down_pub.get(), session,
                             peer_raw->session_token);
-                    peer_raw->up_visitor =
-                            std::make_unique<EidolonMoqtUpstreamVisitor>(peer_raw->flow);
-                    // Backpressure cb_port->"d": возобновляем чтение cb_port при сливе окна "d".
-                    peer_raw->down_pub->SetOnResumable(
-                            [f = peer_raw->flow.get()] { f->ResumeDownstream(); });
+                    auto up_vis = std::make_unique<EidolonMoqtUpstreamVisitor>(
+                            peer_raw->flow, peer_raw->cb_port, peer_raw->down_pub.get(), session);
+                    EidolonMoqtUpstreamVisitor* uv_raw = up_vis.get();
+                    peer_raw->up_visitor = std::move(up_vis);
+                    // Backpressure cb_port->"d": окно "d" слилось ниже low -> будим ВСЕ subgroup-flow'ы.
+                    peer_raw->down_pub->SetOnResumable([uv_raw] { uv_raw->ResumeAll(); });
                     moqt::MessageParameters sub((moqt::Location(0, 0)));  // AbsoluteStart
                     sub.set_forward(true);
                     session->Subscribe(up_track, peer_raw->up_visitor.get(), sub);
@@ -3784,6 +4060,10 @@ static void ConfigureEidolonMoqtSession(moqt::MoqtSession* session, uint16_t cb_
     // Держим peer живым до конца сессии; затем отвязываем мосты.
     session->callbacks().session_deleted_callback = [peer]() mutable {
         LOG(INFO) << "EIDOLON_DIAG: SERVER session_deleted (WT session destroyed)";
+        // Multi-stream: отвязать ВСЕ subgroup-flow'ы (и погасить их coordinator-колбэк) до
+        // уничтожения visitor'а/peer'а, чтобы отложенный FinDownstreamOnQuic был безопасен.
+        if (peer->up_visitor)
+            static_cast<EidolonMoqtUpstreamVisitor*>(peer->up_visitor.get())->DetachAll();
         if (peer->flow) peer->flow->Detach();
         if (peer->dgram_flow) peer->dgram_flow->Detach();
         if (peer->cover_pub) peer->cover_pub->Detach();  // Фаза 6: стоп источника при уходе зонда
@@ -4768,6 +5048,45 @@ EIDOLON_EXPORT EidolonHandle eidolon_dial_moqt(const char* host, uint16_t port, 
     }
     LOG(INFO) << "EIDOLON_DIAG: eidolon_dial_moqt SUCCESS -> returning handle";
     return session.release();
+}
+
+// Multi-stream: открыть новый per-flow reliable subgroup. Создаёт socketpair, отдаёт
+// Go его конец, свой конец регистрирует на g_io_thread (RegisterFlowStream). Синхронного
+// ожидания не нужно — fd валиден сразу, watcher встаёт асинхронно на том же потоке
+// (задачи RegisterFlowStream/teardown/delete сериализованы FIFO -> порядок сохранён).
+EIDOLON_EXPORT intptr_t eidolon_open_stream(EidolonHandle handle) {
+#if BUILDFLAG(IS_POSIX)
+auto* session = static_cast<EidolonSession*>(handle);
+    if (!session || session->is_closed_ || !session->is_moqt_) return -1;
+    if (!g_io_thread) return -1;
+    int sp[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
+        LOG(ERROR) << "EIDOLON_DIAG: eidolon_open_stream socketpair failed errno=" << errno;
+        return -1;
+    }
+    // native держит sp[0] (качает его <-> subgroup), Go получает sp[1].
+    g_io_thread->task_runner()->PostTask(FROM_HERE, base::BindOnce(
+            &EidolonSession::RegisterFlowStream, base::Unretained(session),
+            static_cast<uintptr_t>(sp[0]), static_cast<uintptr_t>(sp[1])));
+    LOG(INFO) << "EIDOLON_DIAG: eidolon_open_stream native_fd=" << sp[0] << " go_fd=" << sp[1];
+    return static_cast<intptr_t>(sp[1]);
+#else
+(void)handle;
+return -1;  // multi-stream: только POSIX (как датаграм-lane)
+#endif
+}
+
+// Multi-stream: закрыть per-flow поток по его Go-fd (FIN subgroup + освободить канал).
+// Закрытие Go-конца fd тоже вызовет EOF-teardown нативно; это явный детерминированный путь.
+EIDOLON_EXPORT void eidolon_close_stream(EidolonHandle handle, uintptr_t go_fd) {
+#if BUILDFLAG(IS_POSIX)
+auto* session = static_cast<EidolonSession*>(handle);
+    if (!session || !g_io_thread) return;
+    g_io_thread->task_runner()->PostTask(FROM_HERE, base::BindOnce(
+            &EidolonSession::CloseFlowByGoFd, base::Unretained(session), go_fd));
+#else
+(void)handle; (void)go_fd;
+#endif
 }
 
 EIDOLON_EXPORT int eidolon_export_key(EidolonHandle handle, uint8_t* out_key, size_t key_len) {
