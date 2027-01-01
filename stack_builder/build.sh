@@ -424,23 +424,27 @@ if ! ninja -C "$out" eidolon; then
   exit 1
 fi
 
-echo "Stripping binaries..."
-STRIP_TOOL="third_party/llvm-build/Release+Asserts/bin/llvm-strip"
-if [ "$host_os" = "win" ]; then
-  STRIP_TOOL="${STRIP_TOOL}.exe"
-fi
-
-if [ -x "$STRIP_TOOL" ]; then
-  echo "Using llvm-strip..."
-  if [ "$host_os" = "win" ]; then
-    "$STRIP_TOOL" --strip-unneeded "$out"/*eidolon*.dll 2>/dev/null || true
-  elif [ "$host_os" = "mac" ]; then
-    "$STRIP_TOOL" -x "$out"/libeidolon.dylib "$out"/libeidolon.so 2>/dev/null || true
-  else
-    "$STRIP_TOOL" --strip-unneeded "$out"/libeidolon.so 2>/dev/null || true
-  fi
+if [ "$PROFILE" = "1" ]; then
+  echo "PROFILE=1: skipping strip — keeping symbols for perf/profiling (measurement-only .so)."
 else
-  echo "llvm-strip not found, skipping."
+  echo "Stripping binaries..."
+  STRIP_TOOL="third_party/llvm-build/Release+Asserts/bin/llvm-strip"
+  if [ "$host_os" = "win" ]; then
+    STRIP_TOOL="${STRIP_TOOL}.exe"
+  fi
+
+  if [ -x "$STRIP_TOOL" ]; then
+    echo "Using llvm-strip..."
+    if [ "$host_os" = "win" ]; then
+      "$STRIP_TOOL" --strip-unneeded "$out"/*eidolon*.dll 2>/dev/null || true
+    elif [ "$host_os" = "mac" ]; then
+      "$STRIP_TOOL" -x "$out"/libeidolon.dylib "$out"/libeidolon.so 2>/dev/null || true
+    else
+      "$STRIP_TOOL" --strip-unneeded "$out"/libeidolon.so 2>/dev/null || true
+    fi
+  else
+    echo "llvm-strip not found, skipping."
+  fi
 fi
 if [ "$IS_ANDROID" = "true" ]; then
   echo "Building clean Android Java libraries (skipping tests)..."
