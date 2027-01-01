@@ -1265,6 +1265,40 @@ static std::string g_cover_ns_override;
 static std::string g_cover_track = "audio";
 
 // -------------------------------------------------------------------------
+// Weaver W1 #4 §9 — JA4 hard-decoy на QUIC-линии: "JA4 ПЕРВЫМ, redirect-to-cover
+// при несовпадении". Вердикт считается на хендшейке (eidolon_ja4_quic_observe,
+// ключ — connection-id) и читается при поднятии туннель-lane
+// (EidolonServerStream::ForwardToGo). deny => туннель-lane НЕ поднимаем; клиенту
+// остаётся лишь анонсированный cover-трек (Вариант-3) — БЕЗ TLS-alert/закрытия
+// соединения, поэтому порт НЕ демаскируется (запрет спеки соблюдён). Токен в
+// 80-байтной meta (acceptMetaLoop, Go) остаётся РЕЗЕРВНЫМ вторым слоем.
+//
+// Определено на ГЛОБАЛЬНОМ scope ДО EidolonServerStream (которая тоже на глобальном
+// scope, ~line 2436), чтобы ForwardToGo видела эти функции по unqualified lookup;
+// eidolon_ja4_quic_observe (extern "C", ПОСЛЕ анонимного namespace) видит их тоже.
+// EidolonJA4Allowed живёт в анонимном namespace ниже — её observe видит, а ForwardToGo
+// нет, поэтому вся membership-логика инкапсулирована здесь через SetVerdict/ConnDenied.
+// Хранилище одноразовое: запись стирается при чтении, чтобы не копить по закрытым conn.
+static std::mutex g_ja4_verdict_mu;
+static std::map<std::string, bool> g_ja4_verdict;  // connection-id (raw bytes) -> allowed
+
+static void EidolonJA4SetVerdict(const std::string& conn_id, bool allowed) {
+    std::lock_guard<std::mutex> lk(g_ja4_verdict_mu);
+    g_ja4_verdict[conn_id] = allowed;
+}
+
+// true => соединение ДОЛЖНО быть лишено туннеля (JA4 mismatch). Нет записи (observe не
+// вызывался или allow-set выключен => allowed=true) => false, туннель разрешён.
+static bool EidolonJA4ConnDenied(const std::string& conn_id) {
+    std::lock_guard<std::mutex> lk(g_ja4_verdict_mu);
+    auto it = g_ja4_verdict.find(conn_id);
+    if (it == g_ja4_verdict.end()) return false;
+    bool denied = !it->second;
+    g_ja4_verdict.erase(it);  // одноразово
+    return denied;
+}
+
+// -------------------------------------------------------------------------
 // MoQT data-plane (Фаза 2): кастомный надёжный паблишер + подписчик туннеля
 // -------------------------------------------------------------------------
 // Watermark'и backpressure восходящего потока (байты недоставленных объектов в окне).
@@ -2514,6 +2548,19 @@ public:
 
 private:
     void ForwardToGo(const std::string& token, const std::string& session_key, const std::string& flow_id) {
+        // Weaver W1 #4 §9 — JA4 ПЕРВЫМ: если отпечаток хендшейка не в allow-set, НЕ
+        // поднимаем туннель-lane. Клиент остаётся с анонсированным cover-треком
+        // (redirect-to-cover). Это per-stream отказ ПОСЛЕ успешного хендшейка —
+        // никакого TLS-alert/закрытия соединения, порт НЕ демаскируется. Токен
+        // (Go acceptMetaLoop) — резервный второй слой. allow-set выкл => всегда false.
+        {
+            const quic::QuicConnectionId& cid = session()->connection_id();
+            if (EidolonJA4ConnDenied(std::string(cid.data(), cid.length()))) {
+                LOG(INFO) << "EIDOLON_DIAG: QUIC JA4 deny -> tunnel lane withheld (cover-only)";
+                Reset(quic::QUIC_STREAM_CANCELLED);  // benign per-stream RST (не TLS-alert)
+                return;
+            }
+        }
         LOG(INFO) << "EIDOLON_DIAG: QUIC server ForwardToGo cb_port=" << cb_port_
                   << " token_prefix=" << (token.size() >= 2 ? (int)(uint8_t)token[0] : -1);
         pump_ = base::MakeRefCounted<BidirectionalPump>(this, base::SingleThreadTaskRunner::GetCurrentDefault());
@@ -4357,14 +4404,22 @@ EIDOLON_EXPORT int eidolon_ja4_compute(const uint8_t* hello, size_t hello_len,
 
 // eidolon_ja4_quic_observe — QUIC-линия (из пропатченного TlsServerHandshaker::
 // EarlySelectCertCallback, см. patch_chromium_v152.py). Считает JA4 той же реализацией и
-// сверяет с allow-set. NON-FATAL: только логирует. Handshake НЕ прерываем (TLS-alert
-// демаскировал бы порт — запрещено спекой; доступ к туннелю на QUIC и так гейтится токеном
-// в 80-байтной meta, см. acceptMetaLoop). Жёсткий decoy на QUIC-линии — CI-доработка (§9).
-extern "C" void eidolon_ja4_quic_observe(const SSL_CLIENT_HELLO* ch) {
+// сверяет с allow-set. §9 (hard-decoy) РЕАЛИЗОВАН: вердикт пишется по connection-id в
+// g_ja4_verdict (EidolonJA4SetVerdict); при несовпадении EidolonServerStream::ForwardToGo
+// НЕ поднимает туннель-lane — клиент остаётся на анонсированном cover-треке (redirect-to-
+// cover). Handshake здесь НЕ прерываем (TLS-alert демаскировал бы порт — запрещено спекой);
+// отказ — per-stream, уже ПОСЛЕ успешного хендшейка. Токен в 80-байтной meta (acceptMetaLoop)
+// остаётся резервным вторым слоем. conn_id — raw-байты server connection-id из
+// session()->connection_id(); nullptr/0 => только лог (гейт выключен, обратная совместимость).
+extern "C" void eidolon_ja4_quic_observe(const SSL_CLIENT_HELLO* ch,
+                                         const uint8_t* conn_id, size_t conn_id_len) {
     if (ch == nullptr) return;
     std::string fp = EidolonJA4Compute(ch, 'q');
     bool allowed = EidolonJA4Allowed(fp);
     LOG(INFO) << "EIDOLON_DIAG: QUIC JA4=" << fp << " allowed=" << allowed;
+    if (conn_id != nullptr && conn_id_len > 0) {
+        EidolonJA4SetVerdict(std::string(reinterpret_cast<const char*>(conn_id), conn_id_len), allowed);
+    }
 }
 
 // Фаза 6 — конфигурация сервиса-прикрытия. Зовётся один раз из Go (StartCoverIngest)

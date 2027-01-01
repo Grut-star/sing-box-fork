@@ -5,13 +5,28 @@ export TMPDIR="$PWD/tmp"
 rm -rf "$TMPDIR"
 mkdir -p "$TMPDIR"
 
+# Profiling build (Phase 0b): PROFILE=1 produces a symbolized libeidolon.so with
+# frame pointers so `perf record --call-graph fp` can rank the QUIC-thread hot path,
+# WITHOUT changing optimization (is_debug stays false, DCHECKs stay off). The default
+# build is unchanged: stripped (symbol_level=0), no extra flags. Profiling .so is for
+# measurement only -- do not ship it.
+if [ "$PROFILE" = "1" ]; then
+  EID_SYMLEVEL=1
+  EID_PROFILE_FLAGS="enable_frame_pointers=true"
+  echo "=> PROFILE=1: symbolized libeidolon.so (symbol_level=1 + frame pointers)"
+else
+  EID_SYMLEVEL=0
+  EID_PROFILE_FLAGS=""
+fi
+
 out=out/Release
 flags="
   is_official_build=false
   chrome_pgo_phase=0
   exclude_unwind_tables=true
   enable_resource_allowlist_generation=false
-  symbol_level=0"
+  symbol_level=${EID_SYMLEVEL}
+  ${EID_PROFILE_FLAGS}"
 
 . ./get-sysroot.sh
 

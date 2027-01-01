@@ -406,9 +406,11 @@ def main():
         'net/third_party/quiche/src/quiche/quic/core/tls_server_handshaker.cc',
         r'(ssl_select_cert_result_t TlsServerHandshaker::EarlySelectCertCallback\(\n'
         r'    const SSL_CLIENT_HELLO\* client_hello\) \{)',
-        r'// [EIDOLON] Weaver W1 #4 — forward-decl нативного JA4-observe (namespace-scope;\n'
+        r'// [EIDOLON] Weaver W1 #4 §9 — forward-decl нативного JA4-observe (namespace-scope;\n'
         r'// block-scope extern "C" запрещён стандартом). Реализация — net/eidolon/eidolon_bridge.cc.\n'
-        r'extern "C" void eidolon_ja4_quic_observe(const SSL_CLIENT_HELLO*);\n'
+        r'// conn_id (raw server connection-id) нужен §9-гейту: по нему ForwardToGo решает,\n'
+        r'// поднимать ли туннель-lane или оставить клиента на cover (redirect-to-cover).\n'
+        r'extern "C" void eidolon_ja4_quic_observe(const SSL_CLIENT_HELLO*, const uint8_t*, size_t);\n'
         r'\n'
         r'\1'
     )
@@ -419,8 +421,12 @@ def main():
         r'(  // This is the first call\.\n  select_cert_status_ = QUIC_PENDING;)',
         r'\1\n'
         r'\n'
-        r'  // [EIDOLON] Weaver W1 #4 — JA4 observe (native-first, обе линии), NON-FATAL.\n'
-        r'  eidolon_ja4_quic_observe(client_hello);'
+        r'  // [EIDOLON] Weaver W1 #4 §9 — JA4 ПЕРВЫМ: считаем отпечаток и пишем вердикт по\n'
+        r'  // connection-id. Хендшейк НЕ прерываем (TLS-alert демаскировал бы порт); гейт —\n'
+        r'  // per-stream в ForwardToGo (deny => туннель-lane не поднимаем, остаётся cover).\n'
+        r'  eidolon_ja4_quic_observe(client_hello,\n'
+        r'      reinterpret_cast<const uint8_t*>(session()->connection_id().data()),\n'
+        r'      session()->connection_id().length());'
     )
 
     # 16. PERF (2026-12-30): клиентский RECV-буфер несущей QUIC 1MB -> 8MB. На скачивании

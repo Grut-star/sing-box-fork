@@ -20,6 +20,10 @@ on:
           - mac-x64
           - mac-arm64
         default: all
+      profile:
+        description: "profile = symbolized build (symbol_level=1 + frame pointers) for perf / Phase 0b. Artifacts are suffixed -profile; MEASUREMENT ONLY, do not ship."
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -217,7 +221,7 @@ jobs:
     env:
       CHROMIUM_VERSION: ${{ needs.prepare.outputs.chromium_version }}
       EXTRA_FLAGS: 'target_cpu="${{ matrix.arch }}"'
-      BUNDLE: eidolon-${{ github.event.release.tag_name || 'dev' }}-${{ github.job }}-${{ matrix.arch }}
+      BUNDLE: eidolon-${{ github.event.release.tag_name || 'dev' }}-${{ github.job }}-${{ matrix.arch }}${{ inputs.profile && '-profile' || '' }}
     steps:
       - uses: actions/checkout@v4
       - name: Setup workspace
@@ -259,6 +263,8 @@ jobs:
       - run: ./get-clang.sh
       - run: ccache -z || true
       - run: ./build.sh
+        env:
+          PROFILE: ${{ inputs.profile && '1' || '0' }}
       - name: Pack artifacts
         run: |
           mkdir ${{ env.BUNDLE }}
@@ -280,7 +286,7 @@ jobs:
     env:
       CHROMIUM_VERSION: ${{ needs.prepare.outputs.chromium_version }}
       EXTRA_FLAGS: 'target_cpu="${{ matrix.arch }}" target_os="android"'
-      BUNDLE: eidolon-${{ github.event.release.tag_name || 'dev' }}-android-${{ matrix.abi }}
+      BUNDLE: eidolon-${{ github.event.release.tag_name || 'dev' }}-android-${{ matrix.abi }}${{ inputs.profile && '-profile' || '' }}
     steps:
       - uses: actions/checkout@v4
       - name: Setup workspace
@@ -320,6 +326,8 @@ jobs:
           sudo apt install ninja-build pkg-config ccache
       - run: ./get-clang.sh
       - run: ./build.sh
+        env:
+          PROFILE: ${{ inputs.profile && '1' || '0' }}
       - name: Pack artifacts
         run: |
           mkdir ${{ env.BUNDLE }}
@@ -342,7 +350,7 @@ jobs:
     env:
       CHROMIUM_VERSION: ${{ needs.prepare.outputs.chromium_version }}
       EXTRA_FLAGS: 'target_cpu="${{ matrix.arch }}"'
-      BUNDLE: eidolon-${{ github.event.release.tag_name || 'dev' }}-${{ github.job }}-${{ matrix.arch }}
+      BUNDLE: eidolon-${{ github.event.release.tag_name || 'dev' }}-${{ github.job }}-${{ matrix.arch }}${{ inputs.profile && '-profile' || '' }}
     steps:
       - name: Enable Git symlinks
         working-directory: .
@@ -374,6 +382,8 @@ jobs:
       - run: ./get-clang.sh
       - run: ~/.cargo/bin/sccache -z || true
       - run: ./build.sh
+        env:
+          PROFILE: ${{ inputs.profile && '1' || '0' }}
       - name: Pack artifacts
         run: |
           mkdir ${{ env.BUNDLE }}
@@ -395,7 +405,7 @@ jobs:
     env:
       CHROMIUM_VERSION: ${{ needs.prepare.outputs.chromium_version }}
       EXTRA_FLAGS: 'target_cpu="${{ matrix.arch }}"'
-      BUNDLE: eidolon-${{ github.event.release.tag_name || 'dev' }}-${{ github.job }}-${{ matrix.arch }}
+      BUNDLE: eidolon-${{ github.event.release.tag_name || 'dev' }}-${{ github.job }}-${{ matrix.arch }}${{ inputs.profile && '-profile' || '' }}
     steps:
       - uses: actions/checkout@v4
       - name: Setup workspace
@@ -418,6 +428,8 @@ jobs:
       - run: pip install setuptools || true
       - run: ./get-clang.sh
       - run: ./build.sh
+        env:
+          PROFILE: ${{ inputs.profile && '1' || '0' }}
       - name: Pack artifacts
         run: |
           mkdir ${{ env.BUNDLE }}
@@ -439,7 +451,7 @@ jobs:
     env:
       CHROMIUM_VERSION: ${{ needs.prepare.outputs.chromium_version }}
       EXTRA_FLAGS: 'target_cpu="${{ matrix.arch }}"'
-      BUNDLE: eidolon-${{ github.event.release.tag_name || 'dev' }}-${{ github.job }}-${{ matrix.arch }}
+      BUNDLE: eidolon-${{ github.event.release.tag_name || 'dev' }}-${{ github.job }}-${{ matrix.arch }}${{ inputs.profile && '-profile' || '' }}
     steps:
       - uses: actions/checkout@v4
       - name: Setup workspace
@@ -462,6 +474,8 @@ jobs:
       - run: pip install setuptools || true
       - run: ./get-clang.sh
       - run: ./build.sh
+        env:
+          PROFILE: ${{ inputs.profile && '1' || '0' }}
       - name: Pack artifacts
         run: |
           mkdir ${{ env.BUNDLE }}
