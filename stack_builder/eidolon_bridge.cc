@@ -1329,35 +1329,48 @@ public:
             : track_(std::move(track)), clock_(clock), on_resumable_(std::move(on_resumable)) {}
 
     // --- Продюсер (поток сессии) ---
-    void AddBytes(std::string_view data) {
-        if (closed_ || data.empty()) return;
+    // Дефолт (одно-streamовый путь): subgroup 0 — поведение идентично прежнему.
+    void AddBytes(std::string_view data) { AddBytes(0, data); }
+    // Multi-stream: публикуем байты flow'а в ЕГО subgroup. object_id глобальный
+    // (уникален в group 0), окно/first_object — по subgroup'у.
+    void AddBytes(uint64_t subgroup, std::string_view data) {
+        if (data.empty()) return;
+        PerSubgroup& sg = sub_[subgroup];
+        if (sg.closed) return;
         uint64_t id = next_object_id_++;
         moqt::Location loc(0, id);
         moqt::PublishedObjectMetadata md;
         md.location = loc;
-        md.subgroup = 0;
+        md.subgroup = subgroup;
         md.status = moqt::MoqtObjectStatus::kNormal;
         md.publisher_priority = moqt::kDefaultPublisherPriority;
-        md.first_object_in_subgroup = (id == 0);
+        md.first_object_in_subgroup = sg.first;
         md.payload_length = data.size();
         md.arrival_time = clock_->ApproximateNow();
-        window_.emplace(id, std::make_shared<moqt::CachedObject>(
+        sg.window.emplace(id, std::make_shared<moqt::CachedObject>(
                 md, quiche::QuicheMemSlice::Copy(data), /*fin_after_this=*/false));
+        sg.first = false;
+        sg.last_id = id;
+        sg.has_object = true;
         bytes_in_window_ += data.size();
-        EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: TrackPublisher[" << track_.ToString() << "] AddBytes id="
-                            << id << " size=" << data.size() << " listeners=" << listeners_.size()
+        EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: TrackPublisher[" << track_.ToString() << "] AddBytes sg="
+                            << subgroup << " id=" << id << " size=" << data.size() << " listeners=" << listeners_.size()
                             << " window=" << bytes_in_window_;
         for (moqt::MoqtObjectListener* l : listeners_) {
-            l->OnNewObjectAvailable(loc, /*subgroup=*/0, moqt::kDefaultPublisherPriority);
+            l->OnNewObjectAvailable(loc, subgroup, moqt::kDefaultPublisherPriority);
         }
     }
 
-    void CloseStream() {
-        if (closed_) return;
-        closed_ = true;
-        moqt::Location last(0, next_object_id_ == 0 ? 0 : next_object_id_ - 1);
+    void CloseStream() { CloseStream(0); }
+    // Закрываем ОДИН subgroup (FIN на его последнем объекте). Пустой subgroup (байтов
+    // не было) не FIN'им — объекта-якоря нет; flow закрывается teardown'ом.
+    void CloseStream(uint64_t subgroup) {
+        auto it = sub_.find(subgroup);
+        if (it == sub_.end() || it->second.closed) return;
+        it->second.closed = true;
+        if (!it->second.has_object) return;
         for (moqt::MoqtObjectListener* l : listeners_) {
-            l->OnNewFinAvailable(last, /*subgroup_id=*/0);
+            l->OnNewFinAvailable(moqt::Location(0, it->second.last_id), subgroup);
         }
     }
 
@@ -1385,18 +1398,24 @@ public:
             uint64_t offset) const override {
         EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: TrackPublisher[" << track_.ToString() << "] GetCachedObject group="
                             << group << " min_object=" << min_object << " offset=" << offset
-                            << " window_objs=" << window_.size();
+                            << " subgroups=" << sub_.size();
         if (group != 0) return std::nullopt;
-        auto it = window_.lower_bound(min_object);
-        if (it == window_.end()) return std::nullopt;  // ещё не произведён — ждём OnNewObjectAvailable
-        if (min_object > highest_pulled_) {
-            highest_pulled_ = min_object;               // всё < min_object доставлено -> эвикт
+        // Маршрутизация по subgroup: каждый QUIC-стрим тянет СВОЙ subgroup. nullopt => 0
+        // (дефолтный одно-streamовый путь — идентичен прежнему single-window поведению).
+        const uint64_t sgid = subgroup.value_or(0);
+        auto sit = sub_.find(sgid);
+        if (sit == sub_.end()) return std::nullopt;
+        PerSubgroup& sg = sit->second;
+        auto it = sg.window.lower_bound(min_object);
+        if (it == sg.window.end()) return std::nullopt;  // ещё не произведён — ждём OnNewObjectAvailable
+        if (min_object > sg.highest_pulled) {
+            sg.highest_pulled = min_object;             // всё < min_object доставлено -> эвикт (в этом subgroup)
             uint64_t evicted = 0;
-            while (!window_.empty() && window_.begin()->first < highest_pulled_) {
-                const uint64_t n = window_.begin()->second->metadata().payload_length;
+            while (!sg.window.empty() && sg.window.begin()->first < sg.highest_pulled) {
+                const uint64_t n = sg.window.begin()->second->metadata().payload_length;
                 bytes_in_window_ -= n;
                 evicted += n;
-                window_.erase(window_.begin());
+                sg.window.erase(sg.window.begin());
             }
             UpdateDeliveryRate(evicted);                 // EIDOLON PERF: feed the adaptive watermark
             if (on_resumable_ && bytes_in_window_ <= LowWatermark()) on_resumable_();
@@ -1409,7 +1428,7 @@ public:
         listeners_.insert(listener);
         LOG(INFO) << "EIDOLON_DIAG: TrackPublisher[" << track_.ToString()
                   << "] AddObjectListener -> listeners=" << listeners_.size()
-                  << " window_objs=" << window_.size();
+                  << " subgroups=" << sub_.size();
         listener->OnSubscribeAccepted();
         // ФИКС гонки publish-before-subscribe: продюсер (Go-FD pump) начинает
         // публиковать объекты сразу после dial, ДО того как пир пришлёт SUBSCRIBE.
@@ -1430,14 +1449,16 @@ public:
         // задвоил бы уже доставленные объекты — поэтому второй раз не реплеим.
         if (backlog_replayed_) return;
         backlog_replayed_ = true;
-        // Снапшот id до нотификаций: OnNewObjectAvailable синхронно дёргает
-        // GetCachedObject, который эвиктит доставленное из window_, поэтому
-        // итерировать сам контейнер во время реплея нельзя (инвалидация).
-        std::vector<uint64_t> replay_ids;
-        replay_ids.reserve(window_.size());
-        for (const auto& entry : window_) replay_ids.push_back(entry.first);
-        for (uint64_t id : replay_ids) {
-            listener->OnNewObjectAvailable(moqt::Location(0, id), /*subgroup=*/0,
+        // Снапшот (subgroup,id) до нотификаций: OnNewObjectAvailable синхронно дёргает
+        // GetCachedObject, который эвиктит доставленное, поэтому итерировать сами окна
+        // во время реплея нельзя (инвалидация). Реплеим по возрастанию ГЛОБАЛЬНОГО id,
+        // чтобы преамбулы/ранние байты всех subgroup'ов пришли в исходном порядке.
+        std::vector<std::pair<uint64_t /*id*/, uint64_t /*subgroup*/>> replay;
+        for (const auto& [sgid, sg] : sub_)
+            for (const auto& entry : sg.window) replay.emplace_back(entry.first, sgid);
+        std::sort(replay.begin(), replay.end());
+        for (const auto& [id, sgid] : replay) {
+            listener->OnNewObjectAvailable(moqt::Location(0, id), sgid,
                                            moqt::kDefaultPublisherPriority);
         }
     }
@@ -1449,8 +1470,15 @@ public:
         return absl::OkStatus();
     }
     std::optional<moqt::Location> largest_location() const override {
-        if (window_.empty()) return std::nullopt;
-        return moqt::Location(0, window_.rbegin()->first);
+        std::optional<uint64_t> hi;
+        for (const auto& [sgid, sg] : sub_) {
+            if (!sg.window.empty()) {
+                const uint64_t last = sg.window.rbegin()->first;
+                if (!hi || last > *hi) hi = last;
+            }
+        }
+        if (!hi) return std::nullopt;
+        return moqt::Location(0, *hi);
     }
     std::optional<quic::QuicTimeDelta> expiration() const override {
         return quic::QuicTimeDelta::Zero();
@@ -1506,14 +1534,25 @@ private:
     raw_ptr<const quic::QuicClock> clock_;
     std::function<void()> on_resumable_;
     moqt::TrackProperties properties_;
-    mutable std::map<uint64_t, std::shared_ptr<moqt::CachedObject>> window_;
-    uint64_t next_object_id_ = 0;
-    mutable uint64_t bytes_in_window_ = 0;
-    mutable uint64_t highest_pulled_ = 0;
+    // Multi-stream (EIDOLON_MULTISTREAM): состояние на КАЖДЫЙ subgroup. Один inner-flow =
+    // один subgroup = отдельный QUIC-стрим внутри трека, без HoL между потоками. object_id
+    // остаётся уникальным в пределах group 0 по ВСЕМ subgroup'ам (требование MoQT), поэтому
+    // счётчик глобальный (next_object_id_), а окна/эвикт/FIN — по subgroup'ам. Дефолтный
+    // одно-streamовый путь = subgroup 0 и байт-в-байт совпадает со старым поведением.
+    struct PerSubgroup {
+        std::map<uint64_t, std::shared_ptr<moqt::CachedObject>> window;
+        uint64_t highest_pulled = 0;   // min_object, ниже которого всё доставлено -> эвикт
+        uint64_t last_id = 0;          // id последнего объекта (для FIN)
+        bool has_object = false;       // был ли хоть один объект (FIN только тогда)
+        bool first = true;             // следующий объект = first_object_in_subgroup
+        bool closed = false;
+    };
+    mutable std::map<uint64_t /*subgroup*/, PerSubgroup> sub_;
+    uint64_t next_object_id_ = 0;                         // уникален в group 0 по ВСЕМ subgroup'ам
+    mutable uint64_t bytes_in_window_ = 0;                // агрегат окон (питает watermark)
     mutable double ewma_rate_bps_ = 0.0;                  // EIDOLON PERF: adaptive-watermark rate estimate
     mutable uint64_t delivered_acc_ = 0;                  // bytes delivered since last rate sample
     mutable quic::QuicTime rate_epoch_ = quic::QuicTime::Zero();
-    bool closed_ = false;
     bool backlog_replayed_ = false;  // backlog реплеится один раз (первой подписке)
     absl::flat_hash_set<moqt::MoqtObjectListener*> listeners_;
 };
