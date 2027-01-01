@@ -27,6 +27,7 @@ static void eidolon_register_protect(void) { eidolon_set_protect(eidolonProtectF
 import "C"
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -267,6 +268,17 @@ func (c *NativeStackConn) RawHandle() unsafe.Pointer {
 	c.closeMu.RLock()
 	defer c.closeMu.RUnlock()
 	return unsafe.Pointer(c.handle)
+}
+
+// IsClosed reports whether the carrier has been torn down. Used by the multi-stream
+// QUIC lane (no smux) to judge liveness off the native carrier instead of a mux.
+func (c *NativeStackConn) IsClosed() bool {
+	if c == nil {
+		return true
+	}
+	c.closeMu.RLock()
+	defer c.closeMu.RUnlock()
+	return c.closed || c.handle == nil
 }
 
 // Migrate переносит несущее QUIC/MoQT-соединение на другую сеть Android
@@ -553,8 +565,16 @@ type LaneAuth struct {
 	SessionKey []byte
 	FlowID     []byte
 	AEADSalt   []byte
-	Principal  [weaver.PrincipalSize]byte
-	Tier       uint8
+	// Token is this subgroup's reliable preamble token (meta[:32]). Multi-stream keys each
+	// subgroup's AEAD off StreamSalt(AEADSalt, Token) — distinct per stream, no nonce reuse.
+	// Unused by the default smux path.
+	Token []byte
+	// Subgroup is the MoQT subgroup id from meta[80:88] (Fix B). For a reliable multi-stream
+	// subgroup>0 it is folded into the token-validation context so each subgroup carries a
+	// distinct single-use weaver slot. 0 on the datagram lane and the default/carrier path.
+	Subgroup  uint64
+	Principal [weaver.PrincipalSize]byte
+	Tier      uint8
 }
 
 func ListenNativeQUIC(ctx context.Context, host string, port int, secret []byte, auth AuthFunc, onAccept func(net.Conn, LaneAuth)) error {
@@ -573,13 +593,18 @@ func ListenNativeMoQT(ctx context.Context, host string, port int, secret []byte,
 // acceptMetaLoop принимает соединения от натива, читает 80-байтовую meta
 // (token‖sessionKey‖flowID), валидирует токен через weaver (с per-lane context) и
 // отдаёт conn обработчику вместе с LaneAuth (inner-AEAD salt + principal/tier).
-func acceptMetaLoop(ln net.Listener, auth AuthFunc, laneCtx []byte, tag string, handle func(conn net.Conn, a LaneAuth)) {
+// meta(88) = token(32)‖sessionKey(32)‖flowID(16)‖subgroup(8 BE). perSubgroup=true (reliable
+// lane): под EIDOLON_MULTISTREAM и для subgroup>0 подмешиваем subgroup в validation-context,
+// так что каждый subgroup несёт РАЗЛИЧИМЫЙ одноразовый weaver-слот (Fix B — устраняет коллизию
+// детерминированных слотов в одном 5с-бакете). subgroup 0 / одно-streamовый путь / датаграм-lane
+// (perSubgroup=false): plain laneCtx — побайтово как было, поле subgroup игнорируется.
+func acceptMetaLoop(ln net.Listener, auth AuthFunc, laneCtx []byte, perSubgroup bool, tag string, handle func(conn net.Conn, a LaneAuth)) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		meta := make([]byte, 80)
+		meta := make([]byte, 88)
 		if _, err := io.ReadFull(conn, meta); err != nil {
 			fmt.Printf("EIDOLON_QUIC_DIAG: %s meta read failed: %v\n", tag, err)
 			conn.Close()
@@ -587,15 +612,20 @@ func acceptMetaLoop(ln net.Listener, auth AuthFunc, laneCtx []byte, tag string, 
 		}
 		token := meta[:32]
 		sessionKey := meta[32:64]
-		flowID := meta[64:]
-		// Токен channel-bound к exporter'у (sessionKey) + разделён по lane через laneCtx.
-		ok, salt, principal, tier := auth(token, sessionKey, laneCtx)
+		flowID := meta[64:80]
+		subgroup := binary.BigEndian.Uint64(meta[80:88])
+		ctx := laneCtx
+		if perSubgroup && subgroup != 0 && eidolonMultiStream() {
+			ctx = append(append([]byte(nil), laneCtx...), meta[80:88]...)
+		}
+		// Токен channel-bound к exporter'у (sessionKey) + разделён по lane/subgroup через ctx.
+		ok, salt, principal, tier := auth(token, sessionKey, ctx)
 		if !ok {
-			fmt.Printf("EIDOLON_QUIC_DIAG: %s token validation FAILED -> closing\n", tag)
+			fmt.Printf("EIDOLON_QUIC_DIAG: %s token validation FAILED -> closing (subgroup=%d)\n", tag, subgroup)
 			conn.Close()
 			continue
 		}
-		go handle(conn, LaneAuth{SessionKey: sessionKey, FlowID: flowID, AEADSalt: salt, Principal: principal, Tier: tier})
+		go handle(conn, LaneAuth{SessionKey: sessionKey, FlowID: flowID, AEADSalt: salt, Token: token, Subgroup: subgroup, Principal: principal, Tier: tier})
 	}
 }
 
@@ -609,7 +639,7 @@ func listenNative(ctx context.Context, host string, port int, secret []byte, aut
 	// DialQUIC кладёт в преамбулу weaver-слот с context=CtxMoQTReliable). Валидируем с
 	// exporter=серверный sessionKey + lane-context → двойной MITM с иным per-leg
 	// exporter'ом не пройдёт. TCP-fallback валидируется ОТДЕЛЬНО в inbound.go (SessionID).
-	go acceptMetaLoop(localListener, auth, weaver.CtxMoQTReliable, "reliable",
+	go acceptMetaLoop(localListener, auth, weaver.CtxMoQTReliable, true /*perSubgroup*/, "reliable",
 		func(conn net.Conn, a LaneAuth) { onAccept(conn, a) })
 
 	// Фаза 4: для MoQT с датаграм-обработчиком поднимаем ВТОРОЙ локальный listener
@@ -623,7 +653,7 @@ func listenNative(ctx context.Context, host string, port int, secret []byte, aut
 			return err
 		}
 		datagramPort = datagramListener.Addr().(*net.TCPAddr).Port
-		go acceptMetaLoop(datagramListener, auth, weaver.CtxMoQTDatagram, "datagram",
+		go acceptMetaLoop(datagramListener, auth, weaver.CtxMoQTDatagram, false /*perSubgroup*/, "datagram",
 			func(conn net.Conn, a LaneAuth) { onDatagram(conn, a) })
 	}
 
@@ -680,6 +710,64 @@ func (c *NativeStackConn) ExportKeyingMaterial() ([]byte, error) {
 	return key, nil
 }
 
+// OpenStream открывает новый per-flow reliable стрим внутри ОДНОЙ MoQT-сессии
+// (multi-stream, EIDOLON_MULTISTREAM): нативка выделяет новый subgroup на треках
+// "u"/"d" (= отдельный QUIC-стрим, без HoL между потоками), создаёт socketpair и
+// возвращает Go-конец fd. Возвращаем net.Conn поверх него — вызывающий сам пишет
+// per-stream преамбулу (свежий одноразовый токен) + AEAD + заголовок назначения;
+// содержимое для нативки прозрачно. Закрытие conn закрывает fd -> нативка FIN'ит
+// subgroup. Только POSIX/MoQT-несущая; на прочих нативка вернёт -1.
+// Возвращает также номер subgroup (>=1), которым нативка пометит объекты этого потока
+// на "u"; клиент солит им reliable-токен (context=CtxMoQTReliable‖BE8(subgroup)), а сервер
+// валидирует тем же sg из meta — различимые одноразовые токены на subgroup (Fix B).
+func (c *NativeStackConn) OpenStream() (net.Conn, uint64, error) {
+	if c == nil {
+		return nil, 0, errors.New("eidolon: nil conn")
+	}
+	c.closeMu.RLock()
+	h := c.handle
+	closed := c.closed
+	c.closeMu.RUnlock()
+	if closed || h == nil {
+		return nil, 0, errors.New("eidolon: open_stream on closed session")
+	}
+	var subgroup C.uint64_t
+	fd := C.eidolon_open_stream(h, &subgroup)
+	if fd < 0 {
+		return nil, 0, errors.New("eidolon: open_stream unavailable (non-POSIX/non-MoQT) or failed")
+	}
+	// net.FileConn дублирует fd и берёт владение дубликатом; os.NewFile-обёртку
+	// закрываем сразу (как в createNativePipe). Закрытие возвращённого conn закроет
+	// дубликат -> Go-конец socketpair -> нативка видит EOF и FIN'ит subgroup.
+	f := os.NewFile(uintptr(fd), "eidolon_stream")
+	if f == nil {
+		return nil, 0, errors.New("eidolon: open_stream returned invalid fd")
+	}
+	conn, err := net.FileConn(f)
+	f.Close()
+	if err != nil {
+		return nil, 0, err
+	}
+	return conn, uint64(subgroup), nil
+}
+
+// CloseStream явно закрывает per-flow стрим по его Go-fd (FIN subgroup). Обычно не
+// требуется — закрытие net.Conn из OpenStream уже шлёт EOF; оставлено для
+// детерминированного teardown из управляющего кода.
+func (c *NativeStackConn) CloseStream(goFd uintptr) {
+	if c == nil {
+		return
+	}
+	c.closeMu.RLock()
+	h := c.handle
+	closed := c.closed
+	c.closeMu.RUnlock()
+	if closed || h == nil {
+		return
+	}
+	C.eidolon_close_stream(h, C.uintptr_t(goFd))
+}
+
 // -------------------------------------------------------------------------
 // Реализация интерфейса net.Conn (Data Plane)
 // -------------------------------------------------------------------------
@@ -717,7 +805,17 @@ func (c *NativeStackConn) Close() error {
 	return err
 }
 
-func (c *NativeStackConn) LocalAddr() net.Addr                { return c.localAddr }
+func (c *NativeStackConn) LocalAddr() net.Addr {
+	// The underlying dataConn is a socketpair, whose LocalAddr() is an abstract
+	// unix address ("@"). sing-box serializes a conn's LocalAddr() into the SOCKS5
+	// CONNECT reply's BND field; a unix addr becomes a malformed domain-type bind
+	// (ATYP=3 "@":0) that clients like curl reject, stalling the whole handshake.
+	// Return a valid IP-type local address so the SOCKS reply is well-formed.
+	if t, ok := c.localAddr.(*net.TCPAddr); ok {
+		return t
+	}
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}
+}
 func (c *NativeStackConn) RemoteAddr() net.Addr               { return c.remoteAddr }
 func (c *NativeStackConn) SetDeadline(t time.Time) error      { return c.dataConn.SetDeadline(t) }
 func (c *NativeStackConn) SetReadDeadline(t time.Time) error  { return c.dataConn.SetReadDeadline(t) }

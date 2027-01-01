@@ -41,7 +41,9 @@ EIDOLON_EXPORT EidolonHandle eidolon_dial_moqt(const char* host, uint16_t port, 
 // per-stream AEAD + заголовок назначения — содержимое прозрачно для нативки). Закрытие
 // fd со стороны Go (или eidolon_close_stream) шлёт FIN по subgroup и освобождает канал.
 // No-op/-1 для не-MoQT/закрытых сессий. Только MoQT-несущая.
-EIDOLON_EXPORT intptr_t eidolon_open_stream(EidolonHandle handle);
+// out_subgroup (может быть NULL): при успехе получает номер subgroup (>=1), которым клиент
+// солит reliable-токен (context=CtxMoQTReliable‖BE8(subgroup)); совпадает с серверным sg.
+EIDOLON_EXPORT intptr_t eidolon_open_stream(EidolonHandle handle, uint64_t* out_subgroup);
 EIDOLON_EXPORT void     eidolon_close_stream(EidolonHandle handle, uintptr_t go_fd);
 
 // Экспорт TLS-ключа (RFC 5705) для нашего внутреннего AEAD

@@ -24,6 +24,10 @@ on:
         description: "profile = symbolized build (symbol_level=1 + frame pointers) for perf / Phase 0b. Artifacts are suffixed -profile; MEASUREMENT ONLY, do not ship."
         type: boolean
         default: false
+      force:
+        description: "force = build even if a release for the current Chromium version already exists (code-change validation, not a version bump). Bypasses the should_build skip."
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -64,7 +68,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="${{ steps.get_version.outputs.VERSION }}"
-          if gh release view "v$VERSION" --repo ${{ github.repository }} >/dev/null 2>&1; then
+          if [ "${{ inputs.force }}" = "true" ]; then
+            echo "force=true: building regardless of existing release v$VERSION (code-change validation)."
+            echo "SHOULD_BUILD=true" >> $GITHUB_OUTPUT
+          elif gh release view "v$VERSION" --repo ${{ github.repository }} >/dev/null 2>&1; then
             echo "Release v$VERSION already exists. Skipping build."
             echo "SHOULD_BUILD=false" >> $GITHUB_OUTPUT
           else

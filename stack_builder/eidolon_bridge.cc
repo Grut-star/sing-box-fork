@@ -661,7 +661,10 @@ struct EidolonSession {
         bool closing = false;                                    // teardown идемпотентен + отложен
     };
     std::map<uint64_t /*subgroup*/, std::unique_ptr<FlowChannel>> flows_;
-    uint64_t next_flow_subgroup_ = 1;                            // 0 зарезервирован под data_fd_
+    // Аллоцируется в eidolon_open_stream (поток-вызыватель FFI, не g_io_thread), поэтому
+    // atomic: subgroup обязан вернуться Go синхронно, чтобы клиент сминтил reliable-токен с
+    // context=CtxMoQTReliable‖BE8(subgroup) (Fix B — различимые токены на subgroup).
+    std::atomic<uint64_t> next_flow_subgroup_{1};                // 0 зарезервирован под data_fd_
 #endif
 
     // Инструменты асинхронного I/O
@@ -1190,11 +1193,12 @@ struct EidolonSession {
     // --- Multi-stream per-flow reliable pump (g_io_thread, POSIX) ---
     // Регистрирует новый per-flow канал (native_fd = наш конец socketpair). Вызывается на
     // g_io_thread (постится из eidolon_open_stream). go_fd хранится только для close-by-fd.
-    void RegisterFlowStream(uintptr_t native_fd, uintptr_t go_fd) {
+    void RegisterFlowStream(uintptr_t native_fd, uintptr_t go_fd, uint64_t subgroup) {
         if (is_closed_) { close(static_cast<int>(native_fd)); return; }
         int flags = fcntl(static_cast<int>(native_fd), F_GETFL, 0);
         if (flags >= 0) fcntl(static_cast<int>(native_fd), F_SETFL, flags | O_NONBLOCK);
-        const uint64_t subgroup = next_flow_subgroup_++;
+        // subgroup аллоцирован вызывателем (eidolon_open_stream) и уже ушёл Go; здесь только
+        // регистрируем канал. Публикуемый на "u" subgroup == возвращённый Go == серверный sg.
         auto fc = std::make_unique<FlowChannel>();
         fc->subgroup = subgroup;
         fc->native_fd = native_fd;
@@ -3233,7 +3237,14 @@ private:
         tcp_socket_ = std::make_unique<net::TCPClientSocket>(
                 net::AddressList(net::IPEndPoint(ip, cb_port_)), nullptr, nullptr, nullptr,
                 net::NetLogSource(), net::handles::kInvalidNetworkHandle);
-        tcp_write_buf_ = token + key + flow_id + rest;  // meta(80) первой, затем данные
+        // meta(88)=token‖key‖flowID‖subgroup(8 BE), затем данные. Fix B: subgroup_ едет в meta,
+        // чтобы Go валидировал reliable-токен с context=CtxMoQTReliable‖BE8(subgroup) (для
+        // subgroup>0). subgroup 0 / одно-streamовый путь: Go игнорит поле (plain-context).
+        unsigned char sg_be[8];
+        uint64_t sg_tmp = subgroup_;
+        for (int i = 7; i >= 0; --i) { sg_be[i] = static_cast<unsigned char>(sg_tmp & 0xff); sg_tmp >>= 8; }
+        tcp_write_buf_ = token + key + flow_id +
+                         std::string(reinterpret_cast<char*>(sg_be), 8) + rest;
         int rv = tcp_socket_->Connect(
                 base::BindOnce(&EidolonMoqtFlow::OnTCPConnect, base::RetainedRef(this)));
         if (rv != net::ERR_IO_PENDING) OnTCPConnect(rv);
@@ -3560,10 +3571,12 @@ private:
         tcp_socket_ = std::make_unique<net::TCPClientSocket>(
                 net::AddressList(net::IPEndPoint(ip, cb_port_)), nullptr, nullptr, nullptr,
                 net::NetLogSource(), net::handles::kInvalidNetworkHandle);
-        // meta(80): token(32)‖key(32)‖flowID(16 нулей). Go валидирует token (channel-bound
-        // к key=sessionKey), строит серверный DatagramCodec(key). Токен — отдельный свежий
-        // (из преамбулы), не reliable (тот одноразовый).
-        cb_write_buf_ = token + key + std::string(16, '\0');
+        // meta(88): token(32)‖key(32)‖flowID(16 нулей)‖subgroup(8 нулей). Go валидирует token
+        // (channel-bound к key=sessionKey), строит серверный DatagramCodec(key). Токен —
+        // отдельный свежий (из преамбулы), не reliable. subgroup-поле всегда 0 на датаграм-lane
+        // (одна на сессию): Go валидирует датаграм-токен plain-context'ом CtxMoQTDatagram.
+        // Ширина meta=88 единообразна с reliable-lane (общий acceptMetaLoop читает 88).
+        cb_write_buf_ = token + key + std::string(16, '\0') + std::string(8, '\0');
         int rv = tcp_socket_->Connect(
                 base::BindOnce(&EidolonMoqtDatagramFlow::OnCbConnect, base::RetainedRef(this)));
         if (rv != net::ERR_IO_PENDING) OnCbConnect(rv);
@@ -5054,7 +5067,7 @@ EIDOLON_EXPORT EidolonHandle eidolon_dial_moqt(const char* host, uint16_t port, 
 // Go его конец, свой конец регистрирует на g_io_thread (RegisterFlowStream). Синхронного
 // ожидания не нужно — fd валиден сразу, watcher встаёт асинхронно на том же потоке
 // (задачи RegisterFlowStream/teardown/delete сериализованы FIFO -> порядок сохранён).
-EIDOLON_EXPORT intptr_t eidolon_open_stream(EidolonHandle handle) {
+EIDOLON_EXPORT intptr_t eidolon_open_stream(EidolonHandle handle, uint64_t* out_subgroup) {
 #if BUILDFLAG(IS_POSIX)
 auto* session = static_cast<EidolonSession*>(handle);
     if (!session || session->is_closed_ || !session->is_moqt_) return -1;
@@ -5064,14 +5077,20 @@ auto* session = static_cast<EidolonSession*>(handle);
         LOG(ERROR) << "EIDOLON_DIAG: eidolon_open_stream socketpair failed errno=" << errno;
         return -1;
     }
+    // Fix B: аллоцируем subgroup ЗДЕСЬ (синхронно), чтобы вернуть его Go до записи преамбулы —
+    // клиенту нужен subgroup для context=CtxMoQTReliable‖BE8(subgroup) reliable-токена. atomic:
+    // вызыватель ≠ g_io_thread. Публикация на "u" использует тот же subgroup (FlowChannel).
+    const uint64_t subgroup = session->next_flow_subgroup_.fetch_add(1, std::memory_order_relaxed);
+    if (out_subgroup) *out_subgroup = subgroup;
     // native держит sp[0] (качает его <-> subgroup), Go получает sp[1].
     g_io_thread->task_runner()->PostTask(FROM_HERE, base::BindOnce(
             &EidolonSession::RegisterFlowStream, base::Unretained(session),
-            static_cast<uintptr_t>(sp[0]), static_cast<uintptr_t>(sp[1])));
-    LOG(INFO) << "EIDOLON_DIAG: eidolon_open_stream native_fd=" << sp[0] << " go_fd=" << sp[1];
+            static_cast<uintptr_t>(sp[0]), static_cast<uintptr_t>(sp[1]), subgroup));
+    LOG(INFO) << "EIDOLON_DIAG: eidolon_open_stream native_fd=" << sp[0] << " go_fd=" << sp[1]
+              << " subgroup=" << subgroup;
     return static_cast<intptr_t>(sp[1]);
 #else
-(void)handle;
+(void)handle; (void)out_subgroup;
 return -1;  // multi-stream: только POSIX (как датаграм-lane)
 #endif
 }
