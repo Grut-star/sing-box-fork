@@ -29,6 +29,7 @@ typedef SSIZE_T ssize_t;
 #include "base/at_exit.h"
 #include "base/task/thread_pool/thread_pool_instance.h"
 #include "base/command_line.h"
+#include "base/system/sys_info.h"  // [EIDOLON multi-worker] SysInfo::NumberOfProcessors()
 #include "base/logging.h"
 // EIDOLON_DIAG: полное определение LoggingSettings и констант LoggingDestination
 // (LOG_TO_SYSTEM_DEBUG_LOG) в Chromium 155+ вынесено из base/logging.h сюда.
@@ -210,6 +211,7 @@ namespace {
 #include "quiche/quic/core/batch_writer/quic_gso_batch_writer.h" // A1: GSO send-batch (Linux; .cc втянут патчем в epoll_tool_support)
 #endif
 #include "quiche/quic/core/io/socket.h"
+#include "quiche/quic/core/quic_udp_socket.h"  // [EIDOLON multi-worker] QuicUdpSocketApi (SO_REUSEPORT bind)
 #include "quiche/quic/core/io/quic_default_event_loop.h"
 #include "quiche/quic/core/quic_default_clock.h"
 #include "quiche/quic/core/quic_default_connection_helper.h"
@@ -2663,29 +2665,71 @@ private:
 // === СЕРВЕРНАЯ ЧАСТЬ QUIC СТРОГО ПОД ЛИНУКС ===
 #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
 
-// Указатель на серверный QUIC event loop для кросс-потокового WakeUp:
-// когда g_io_thread постит задачу на g_quic_thread (WriteOrBufferBody/ResetQUIC),
-// будим RunEventLoopOnce, чтобы задача исполнилась без ожидания таймаута (50 мс).
-static quic::QuicEventLoop* g_quic_event_loop = nullptr;
+// [EIDOLON multi-worker] K параллельных QUIC-воркеров (SO_REUSEPORT). Каждый воркер —
+// свой поток + event loop + dispatcher + UDP-сокет, все на один host:port. Ядро раскидывает
+// соединения по воркерам хешем 4-кортежа; соединение живёт на ОДНОМ воркере всю свою жизнь
+// (детали — EIDOLON_MULTIWORKER_DESIGN.md). K=1 == прежнее однопоточное поведение.
+// event_loop/gso_writer были ПРОЦЕССНЫМИ глобалами (один сервер) — теперь на воркер, т.к.
+// при K>1 каждый воркер держит свой loop/writer; единый глобал клобберился и WakeUp/Flush
+// попадали не в тот воркер.
+struct EidolonQuicWorker {
+    std::unique_ptr<base::Thread> thread;
+    scoped_refptr<base::SingleThreadTaskRunner> runner;
+    // Кросс-потоковый WakeUp: когда g_io_thread постит задачу ЭТОМУ воркеру, будим его loop,
+    // чтобы задача исполнилась без ожидания 50мс-таймаута RunEventLoopOnce.
+    quic::QuicEventLoop* event_loop = nullptr;       // ставится в Run() ЭТОГО воркера
+    // GSO batch-writer: принудительный Flush() сразу после downstream-объекта, иначе пакет
+    // копится в GSO-буфере до следующего flush (в простое — раз в ~10с по входящему).
+    quic::QuicGsoBatchWriter* gso_writer = nullptr;  // ставится в Run() ЭТОГО воркера
+};
+// Создаётся в eidolon_init (K штук); unique_ptr => указатели на элементы стабильны (карта
+// не растёт после создания), поэтому flow/pump могут хранить EidolonQuicWorker* безопасно.
+static std::vector<std::unique_ptr<EidolonQuicWorker>> g_quic_workers;
+// На потоке каждого воркера указывает на его контекст (ставится первым делом в Run() воркера).
+// На g_io_thread и прочих потоках — nullptr.
+static thread_local EidolonQuicWorker* tls_worker = nullptr;
 
-// Серверный GSO batch-writer (владеет им dispatcher_ в EidolonMoqtListenHelper).
-// Нужен для принудительного Flush() сразу после публикации downstream-объекта на
-// g_quic_thread — иначе пакет копится в GSO-буфере до следующего flush (который в
-// простое запускается только обработкой входящего пакета → отдача раз в ~10с).
-static quic::QuicGsoBatchWriter* g_server_gso_writer = nullptr;
-
-static void WakeQuicLoop() {
-    if (g_quic_event_loop && g_quic_event_loop->SupportsWakeUp()) {
-        g_quic_event_loop->WakeUp();
+// Кросс-потоковый WakeUp КОНКРЕТНОГО воркера (зовётся с g_io_thread ПОСЛЕ PostTask на него).
+static void WakeQuicLoop(EidolonQuicWorker* w) {
+    if (w && w->event_loop && w->event_loop->SupportsWakeUp()) {
+        w->event_loop->WakeUp();
     }
+}
+
+// [EIDOLON multi-worker] Точная копия quic::CreateAndBindServerSocket
+// (net/.../quiche/quic/core/io/quic_server_io_harness.cc) ПЛЮС SO_REUSEPORT перед bind,
+// чтобы K воркеров биндили ОДИН host:port: ядро раскидывает датаграммы по сокетам хешем
+// 4-кортежа, и все пакеты одного соединения всегда попадают на один сокет/воркер.
+// SO_REUSEPORT обязателен на КАЖДОМ сокете, включая первый, иначе второй bind = EADDRINUSE.
+// На Linux SocketFd == int (socket.h), поэтому raw setsockopt корректен. K=1 — один сокет,
+// флаг безвреден. Созданный сокет уже неблокирующий, с нужными rcv/snd-буферами (Create).
+static absl::StatusOr<quic::OwnedSocketFd> EidolonCreateAndBindReusePortSocket(
+        const quic::QuicSocketAddress& bind_address) {
+    quic::OwnedSocketFd fd(quic::QuicUdpSocketApi().Create(
+            bind_address.host().AddressFamilyToInt(),
+            /*receive_buffer_size=*/static_cast<int>(quic::kDefaultSocketReceiveBuffer),
+            /*send_buffer_size=*/static_cast<int>(quic::kDefaultSocketReceiveBuffer)));
+    if (!fd.valid()) {
+        return absl::InternalError("eidolon: failed to create server socket");
+    }
+    int one = 1;
+    if (::setsockopt(*fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) != 0) {
+        return absl::InternalError("eidolon: SO_REUSEPORT setsockopt failed");
+    }
+    if (absl::Status bind_status = quic::socket_api::Bind(*fd, bind_address);
+        !bind_status.ok()) {
+        return bind_status;
+    }
+    return fd;
 }
 
 class EidolonServerStream;
 
 class BidirectionalPump : public base::RefCountedThreadSafe<BidirectionalPump> {
 public:
-    BidirectionalPump(EidolonServerStream* quic_stream, scoped_refptr<base::SingleThreadTaskRunner> quic_runner)
-            : quic_stream_(quic_stream), quic_runner_(std::move(quic_runner)),
+    BidirectionalPump(EidolonServerStream* quic_stream, scoped_refptr<base::SingleThreadTaskRunner> quic_runner,
+                      EidolonQuicWorker* worker)
+            : quic_stream_(quic_stream), quic_runner_(std::move(quic_runner)), worker_(worker),
               read_buf_(base::MakeRefCounted<net::IOBufferWithSize>(262144)) {}
 
     // Declarations only. Implementations moved below EidolonServerStream.
@@ -2721,6 +2765,7 @@ private:
     base::Lock quic_lock_;
     raw_ptr<EidolonServerStream> quic_stream_;
     scoped_refptr<base::SingleThreadTaskRunner> quic_runner_;
+    EidolonQuicWorker* worker_ = nullptr;  // [multi-worker] воркер, которому будим loop
     std::unique_ptr<net::StreamSocket> tcp_socket_;
     scoped_refptr<net::IOBufferWithSize> read_buf_;
     // Буфер исходящих в TCP данных и флаги — только g_io_thread.
@@ -2832,7 +2877,7 @@ private:
         }
         LOG(INFO) << "EIDOLON_DIAG: QUIC server ForwardToGo cb_port=" << cb_port_
                   << " token_prefix=" << (token.size() >= 2 ? (int)(uint8_t)token[0] : -1);
-        pump_ = base::MakeRefCounted<BidirectionalPump>(this, base::SingleThreadTaskRunner::GetCurrentDefault());
+        pump_ = base::MakeRefCounted<BidirectionalPump>(this, base::SingleThreadTaskRunner::GetCurrentDefault(), tls_worker);
         g_io_thread->task_runner()->PostTask(FROM_HERE,
                                              base::BindOnce(&BidirectionalPump::ConnectTCP, pump_, cb_port_, token, session_key, flow_id));
 
@@ -2925,7 +2970,7 @@ void BidirectionalPump::ResetQUIC() {
             self->quic_stream_->Reset(quic::QUIC_STREAM_CANCELLED);
         }
     }, base::RetainedRef(this)));
-    WakeQuicLoop();
+    WakeQuicLoop(worker_);
 }
 
 void BidirectionalPump::PumpTCPToQUIC() {
@@ -2960,7 +3005,7 @@ void BidirectionalPump::OnTCPRead(int rv) {
         g_io_thread->task_runner()->PostTask(
             FROM_HERE, base::BindOnce(&BidirectionalPump::PumpTCPToQUIC, self));
     }, base::RetainedRef(this), std::string(read_buf_->data(), rv)));
-    WakeQuicLoop();
+    WakeQuicLoop(worker_);
 }
 
 class EidolonServerSession : public quic::QuicSimpleServerSession {
@@ -3047,7 +3092,8 @@ public:
         // а НЕ на ThreadPool: иначе OnBodyAvailable/ForwardToGo падают на
         // SingleThreadTaskRunner::GetCurrentDefault(), а постленные на QUIC-поток
         // задачи (запись в стрим) некому исполнять.
-        g_quic_thread->task_runner()->PostTask(
+        // [multi-worker] сырой QUIC-лейн (не основная несущая) — на воркере 0.
+        g_quic_workers[0]->runner->PostTask(
                 FROM_HERE, base::BindOnce(&QUICListenHelper::Run, base::Unretained(listener)));
     }
 
@@ -3056,6 +3102,7 @@ private:
             : host_(host), port_(port), cb_port_(cb_port) {}
 
     void Run() {
+        tls_worker = g_quic_workers[0].get();  // [multi-worker] сырой QUIC-лейн на воркере 0
         backend_ = std::make_unique<quic::QuicMemoryCacheBackend>();
 
         auto proof_source = std::make_unique<net::ProofSourceChromium>();
@@ -3085,7 +3132,7 @@ private:
             return;
         }
         LOG(INFO) << "EIDOLON_DIAG: QUIC server listening (pumped) on " << host_ << ":" << port_;
-        g_quic_event_loop = server_->event_loop();
+        tls_worker->event_loop = server_->event_loop();  // [multi-worker] на воркер (не глобал)
         // Вместо блокирующего HandleEventsForever крутим event loop самоперепостящейся
         // задачей: WaitForEvents = RunEventLoopOnce(50мс), между итерациями g_quic_thread
         // исполняет постленные задачи (запись в QUIC-стрим, reset). Объект живёт, пока
@@ -3096,7 +3143,7 @@ private:
     void PumpOnce() {
         if (!server_) return;
         server_->WaitForEvents();
-        g_quic_thread->task_runner()->PostTask(
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
                 FROM_HERE, base::BindOnce(&QUICListenHelper::PumpOnce, base::Unretained(this)));
     }
 
@@ -3124,7 +3171,11 @@ public:
                     std::shared_ptr<std::string> dgram_token = nullptr, uint64_t subgroup = 0)
             : cb_port_(cb_port), down_pub_(down_pub), session_(session),
               subgroup_(subgroup), dgram_token_(std::move(dgram_token)),
-              read_buf_(base::MakeRefCounted<net::IOBufferWithSize>(262144)) {}
+              read_buf_(base::MakeRefCounted<net::IOBufferWithSize>(262144)) {
+        // [multi-worker] захватываем контекст воркера: ctor исполняется на воркере, принявшем
+        // сессию; io→quic посты этого flow'а должны идти именно на него.
+        worker_ = tls_worker;
+    }
 
     // [g_quic_thread] Coordinator (upstream visitor) подписывается на закрытие этого flow'а
     // (cb_port/target закрылся) — чтобы снять subgroup>0 из карты. Для subgroup 0 не зовётся.
@@ -3162,7 +3213,7 @@ public:
                     // EIDOLON PERF-DIAG: begin carrier BBR-state sampling for this download
                     // (g_quic_thread; stops itself when the session detaches).
                     if (g_diag_stats.load(std::memory_order_relaxed)) {
-                        g_quic_thread->task_runner()->PostDelayedTask(
+                        base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
                                 FROM_HERE,
                                 base::BindOnce(&EidolonMoqtFlow::LogCarrierStats, base::RetainedRef(this)),
                                 base::Milliseconds(250));
@@ -3250,7 +3301,7 @@ private:
                       << " feed_pipeline=" << g_feed_pipeline.load(std::memory_order_relaxed)
                       << " feed_pauses=" << g_feed_pauses.load(std::memory_order_relaxed);
         }
-        g_quic_thread->task_runner()->PostDelayedTask(
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
                 FROM_HERE, base::BindOnce(&EidolonMoqtFlow::LogCarrierStats, base::RetainedRef(this)),
                 base::Milliseconds(250));
     }
@@ -3309,8 +3360,9 @@ private:
         cb_closed_ = true;
         tcp_socket_.reset();
         if (subgroup_ == 0) return;  // default single-stream path — без per-subgroup FIN
-        g_quic_thread->task_runner()->PostTask(
+        worker_->runner->PostTask(  // [multi-worker] на воркер ЭТОГО flow'а
                 FROM_HERE, base::BindOnce(&EidolonMoqtFlow::FinDownstreamOnQuic, base::RetainedRef(this)));
+        WakeQuicLoop(worker_);
     }
     // [g_quic_thread] FIN "d"-subgroup (клиент закроет inner-conn) + убрать flow из карты.
     void FinDownstreamOnQuic() {
@@ -3337,7 +3389,7 @@ private:
         feed_inflight_.fetch_add(1);
         // Отдаём порцию в "d"-паблишер на g_quic_thread; больше НЕ ждём round-trip, чтобы
         // читать следующую (Round 3: читаем вперёд до g_feed_pipeline чанков — ниже).
-        g_quic_thread->task_runner()->PostTask(
+        worker_->runner->PostTask(  // [multi-worker] на воркер ЭТОГО flow'а
                 FROM_HERE, base::BindOnce([](scoped_refptr<EidolonMoqtFlow> self, std::string d) {
                     if (self->down_pub_) self->down_pub_->AddBytes(self->subgroup_, d);  // subgroup 0 == AddBytes(d)
                     g_feed_objs.fetch_add(1, std::memory_order_relaxed);
@@ -3351,8 +3403,8 @@ private:
                     // ожидания тика PumpOnce. Flush() на пустом батче — дешёвый no-op.
                     // EIDOLON PERF-DIAG: EIDOLON_NO_FLUSH_PER_OBJECT=1 skips this to test
                     // whether flush-per-256KB fragments GSO batching (PumpOnce still flushes).
-                    if (!g_no_flush_per_obj.load(std::memory_order_relaxed) && g_server_gso_writer)
-                        g_server_gso_writer->Flush();
+                    if (!g_no_flush_per_obj.load(std::memory_order_relaxed) && tls_worker && tls_worker->gso_writer)
+                        tls_worker->gso_writer->Flush();  // [multi-worker] writer ЭТОГО воркера
                     self->feed_inflight_.fetch_sub(1);
                     // Backpressure: окно "d" переполнено (медленный клиент) — пауза; ResumeDownstream
                     // возобновит после слива ниже low-watermark. Иначе освободили слот конвейера —
@@ -3368,7 +3420,7 @@ private:
                                 FROM_HERE, base::BindOnce(&EidolonMoqtFlow::PumpTCPToDownstream, self));
                     }
                 }, base::RetainedRef(this), std::string(read_buf_->data(), rv)));
-        WakeQuicLoop();
+        WakeQuicLoop(worker_);
         // Round 3 read-ahead: try to read the next chunk right now. PumpTCPToDownstream
         // re-checks all three bounds, so this is a no-op once the pipeline is full.
         PumpTCPToDownstream();
@@ -3394,6 +3446,7 @@ private:
     std::atomic<int> feed_inflight_{0};         // cb_port chunks read-but-not-yet-published
     std::atomic<bool> feed_wm_paused_{false};   // mirror of downstream_paused_, readable on g_io_thread
     bool tcp_read_pending_ = false;             // g_io_thread: a cb_port Read is outstanding
+    EidolonQuicWorker* worker_ = nullptr;       // [multi-worker] воркер этого flow'а (захвачен в ctor)
 };
 
 // Подписчик восходящего трека "u" на сервере + multi-stream demux-координатор.
@@ -3480,7 +3533,10 @@ public:
                             moqt::MoqtSession* session, std::shared_ptr<std::string> dgram_token)
             : cb_port_(cb_port), down_pub_(down_pub), session_(session),
               dgram_token_(std::move(dgram_token)),
-              read_buf_(base::MakeRefCounted<net::IOBufferWithSize>(262144)) {}
+              read_buf_(base::MakeRefCounted<net::IOBufferWithSize>(262144)) {
+        // [multi-worker] ctor исполняется на воркере этой сессии — захватываем его для io→quic.
+        worker_ = tls_worker;
+    }
 
     // [g_quic_thread] Ранний коннект датаграм-cb_port: вызывается reliable-flow'ом сразу
     // после разбора преамбулы (dgram_token_ готов и СВЕЖ — в окне валидности токена ~15с).
@@ -3497,7 +3553,7 @@ public:
         // Фаза 4 (б): периодический push телеметрии несущей в Go (downstream
         // flow control: spare-clamp/ECN для server->client FEC). Снимаем на
         // g_quic_thread (сессия жива), шлём тем же каналом, что датаграммы.
-        g_quic_thread->task_runner()->PostDelayedTask(
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
                 FROM_HERE, base::BindOnce(&EidolonMoqtDatagramFlow::EmitStats,
                                           base::RetainedRef(this)),
                 base::Milliseconds(200));
@@ -3583,7 +3639,7 @@ private:
                     FROM_HERE, base::BindOnce(&EidolonMoqtDatagramFlow::WriteToCb,
                                               base::RetainedRef(this), std::move(frame)));
         }
-        g_quic_thread->task_runner()->PostDelayedTask(
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
                 FROM_HERE, base::BindOnce(&EidolonMoqtDatagramFlow::EmitStats,
                                           base::RetainedRef(this)),
                 base::Milliseconds(200));
@@ -3650,14 +3706,14 @@ private:
             std::string payload = cb_read_buf_.substr(off + 2, len);
             off += 2 + len;
             if (len == 0) continue;
-            g_quic_thread->task_runner()->PostTask(
+            worker_->runner->PostTask(  // [multi-worker] на воркер ЭТОГО flow'а
                     FROM_HERE, base::BindOnce([](scoped_refptr<EidolonMoqtDatagramFlow> self,
                                                  std::string d) {
                         if (self->down_pub_) self->down_pub_->AddDatagram(d);
                     }, base::RetainedRef(this), std::move(payload)));
         }
         if (off > 0) cb_read_buf_.erase(0, off);
-        WakeQuicLoop();
+        WakeQuicLoop(worker_);
         PumpCbToDownstream();  // датаграммы fire-and-forget: читаем дальше без backpressure
     }
 
@@ -3672,6 +3728,7 @@ private:
     bool cb_connected_ = false;                    // g_io_thread
     bool cb_write_pending_ = false;                // g_io_thread
     std::string cb_write_buf_;                     // g_io_thread
+    EidolonQuicWorker* worker_ = nullptr;          // [multi-worker] воркер этого flow'а (захвачен в ctor)
 };
 
 // Подписчик входящего датаграм-трека "ud" на сервере -> датаграм-мост.
@@ -3802,9 +3859,22 @@ private:
 // pubs_ — на g_quic_thread; сокет и чтение — на g_io_thread.
 class EidolonCoverBroadcaster {
 public:
+    // [multi-worker] один бродкастер НА ВОРКЕР: cover-машинерия остаётся однопоточной в
+    // пределах воркера (как было при единственном g_quic_thread) — без locks и кросс-
+    // воркерных постов, pubs_ каждого воркера трогает только его поток. Цена: до K
+    // соединений к Go cover-источнику (по зонду на воркер). Зовётся только на воркер-
+    // потоке (путь подписки AddObjectListener), поэтому tls_worker валиден.
     static EidolonCoverBroadcaster* Get() {
-        static base::NoDestructor<EidolonCoverBroadcaster> inst;
-        return inst.get();
+        EidolonQuicWorker* w = tls_worker;
+        static base::NoDestructor<std::map<EidolonQuicWorker*, std::unique_ptr<EidolonCoverBroadcaster>>> reg;
+        static base::NoDestructor<base::Lock> mu;
+        base::AutoLock lock(*mu);  // защищает ТОЛЬКО создание (редко, раз на воркер)
+        auto& slot = (*reg)[w];
+        if (!slot) {
+            slot.reset(new EidolonCoverBroadcaster());
+            slot->worker_ = w;
+        }
+        return slot.get();
     }
 
     // [g_quic_thread] у паблишера появился первый подписчик.
@@ -3889,12 +3959,12 @@ private:
             if (inbuf_.size() - pos - 2 < n) break;  // кадр ещё не целиком
             std::string payload = inbuf_.substr(pos + 2, n);
             pos += 2 + n;
-            g_quic_thread->task_runner()->PostTask(
+            worker_->runner->PostTask(  // [multi-worker] на СВОЙ воркер (pubs_ этого воркера)
                     FROM_HERE, base::BindOnce(&EidolonCoverBroadcaster::Distribute,
                                               base::Unretained(this), std::move(payload)));
         }
         if (pos > 0) inbuf_.erase(0, pos);
-        WakeQuicLoop();
+        WakeQuicLoop(worker_);
         ReadOnIo();
     }
     void CloseOnIo() {
@@ -3911,11 +3981,12 @@ private:
         for (EidolonCoverTrackPublisher* p : snapshot) p->PushPayload(payload);
     }
 
-    absl::flat_hash_set<EidolonCoverTrackPublisher*> pubs_;  // g_quic_thread
+    absl::flat_hash_set<EidolonCoverTrackPublisher*> pubs_;  // worker_ thread (per-worker)
     std::unique_ptr<net::TCPClientSocket> socket_;           // g_io_thread
     scoped_refptr<net::IOBufferWithSize> read_buf_;          // g_io_thread
     std::string inbuf_;                                      // g_io_thread
     std::atomic<bool> want_connected_{false};
+    EidolonQuicWorker* worker_ = nullptr;  // [multi-worker] воркер, которому принадлежит этот бродкастер
 };
 
 void EidolonCoverTrackPublisher::AddObjectListener(
@@ -4114,9 +4185,14 @@ class EidolonMoqtListenHelper {
 public:
     static void Start(const std::string& host, uint16_t port, uint16_t cb_port,
                       uint16_t dgram_cb_port) {
-        auto* self = new EidolonMoqtListenHelper(host, port, cb_port, dgram_cb_port);
-        g_quic_thread->task_runner()->PostTask(
-                FROM_HERE, base::BindOnce(&EidolonMoqtListenHelper::Run, base::Unretained(self)));
+        // [EIDOLON multi-worker] один listen-helper НА КАЖДЫЙ воркер; каждый биндит свой
+        // SO_REUSEPORT-сокет на тот же host:port и крутит свой event loop на своём потоке.
+        for (auto& w : g_quic_workers) {
+            auto* self = new EidolonMoqtListenHelper(host, port, cb_port, dgram_cb_port);
+            self->worker_ = w.get();
+            w->runner->PostTask(
+                    FROM_HERE, base::BindOnce(&EidolonMoqtListenHelper::Run, base::Unretained(self)));
+        }
     }
 
 private:
@@ -4126,6 +4202,7 @@ private:
               config_(moqt::GenerateQuicConfig()) {}  // QuicConfig не копируется присваиванием
 
     void Run() {
+        tls_worker = worker_;  // [EIDOLON multi-worker] этот поток обслуживает ЭТОТ воркер
         auto proof_source = std::make_unique<net::ProofSourceChromium>();
         if (!proof_source->Initialize(base::FilePath(FILE_PATH_LITERAL("cert.pem")),
                                       base::FilePath(FILE_PATH_LITERAL("key.pem")),
@@ -4209,7 +4286,9 @@ private:
             delete this; return;
         }
         quic::QuicSocketAddress address(ip, port_);
-        auto fd = quic::CreateAndBindServerSocket(address);
+        // [EIDOLON multi-worker] SO_REUSEPORT-бинд: K воркеров на один host:port (см. helper
+        // EidolonCreateAndBindReusePortSocket выше). K=1 == один сокет, как прежде.
+        auto fd = EidolonCreateAndBindReusePortSocket(address);
         if (!fd.ok()) {
             LOG(ERROR) << "eidolon: MoQT CreateAndBindServerSocket failed: " << fd.status();
             delete this; return;
@@ -4243,11 +4322,11 @@ private:
         // группы). Ядро сервера GSO поддерживает (5.15, UDP_SEGMENT OK). Откат =
         // io_->InitializeWriter();
         auto* gso_writer = new quic::QuicGsoBatchWriter(*fd_);
-        g_server_gso_writer = gso_writer;  // НЕ владеем: InitializeWithWriter передаёт владение dispatcher_
+        worker_->gso_writer = gso_writer;  // [multi-worker] НА ВОРКЕР (не глобал); владеет dispatcher_
         dispatcher_->InitializeWithWriter(gso_writer);
         LOG(INFO) << "EIDOLON_DIAG: MoQT server GSO batch-writer initialized (A1)";
         LOG(INFO) << "EIDOLON_DIAG: MoQT server listening on " << host_ << ":" << port_;
-        g_quic_event_loop = event_loop_.get();
+        worker_->event_loop = event_loop_.get();  // [multi-worker] НА ВОРКЕР (не глобал)
         PumpOnce();
     }
 
@@ -4271,8 +4350,8 @@ private:
         // запись через OnCanWrite, keep-alive. Без него они копились бы в GSO-буфере до
         // следующего входящего. Flush после каждого прогона петли = "flush после write-
         // бандла", что и требует batch-writer. Flush() на пустом батче — дешёвый no-op.
-        if (g_server_gso_writer) g_server_gso_writer->Flush();
-        g_quic_thread->task_runner()->PostTask(
+        if (worker_->gso_writer) worker_->gso_writer->Flush();
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
                 FROM_HERE, base::BindOnce(&EidolonMoqtListenHelper::PumpOnce, base::Unretained(this)));
     }
 
@@ -4288,6 +4367,7 @@ private:
     std::unique_ptr<quic::WebTransportOnlyDispatcher> dispatcher_;
     quic::OwnedSocketFd fd_;
     std::unique_ptr<quic::QuicServerIoHarness> io_;
+    EidolonQuicWorker* worker_ = nullptr;  // [multi-worker] воркер, на котором крутится этот listener
 };
 
 #endif // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
@@ -5032,10 +5112,31 @@ EIDOLON_EXPORT void eidolon_init() {
         // Только там, где компилируется серверный QUIC (Linux/ChromeOS); на клиенте
         // (Android) QUICListenHelper не собирается, лишний поток не нужен.
 #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
-        g_quic_thread = new base::Thread("EidolonQuicThread");
-        base::Thread::Options quic_options;
-        quic_options.message_pump_type = base::MessagePumpType::IO;
-        g_quic_thread->StartWithOptions(std::move(quic_options));
+        // [EIDOLON multi-worker] K воркерных потоков под серверный QUIC (SO_REUSEPORT,
+        // см. EIDOLON_MULTIWORKER_DESIGN.md). K = EIDOLON_QUIC_WORKERS, по умолчанию
+        // min(online CPUs, 8), минимум 1. K=1 == прежнее однопоточное поведение.
+        int qworkers;
+        if (const char* wenv = std::getenv("EIDOLON_QUIC_WORKERS"); wenv && wenv[0]) {
+            qworkers = std::atoi(wenv);
+        } else {
+            qworkers = base::SysInfo::NumberOfProcessors();
+        }
+        if (qworkers < 1) qworkers = 1;
+        if (qworkers > 8) qworkers = 8;
+        for (int wi = 0; wi < qworkers; ++wi) {
+            auto w = std::make_unique<EidolonQuicWorker>();
+            w->thread = std::make_unique<base::Thread>(
+                    std::string("EidolonQuicThread") + std::to_string(wi));
+            base::Thread::Options quic_options;
+            quic_options.message_pump_type = base::MessagePumpType::IO;
+            w->thread->StartWithOptions(std::move(quic_options));
+            w->runner = w->thread->task_runner();
+            g_quic_workers.push_back(std::move(w));
+        }
+        // Алиас на воркер 0: любой неконвертированный путь, ещё ссылающийся на g_quic_thread,
+        // остаётся рабочим (целится в воркер 0) — страховка, а не штатный путь.
+        g_quic_thread = g_quic_workers[0]->thread.get();
+        LOG(INFO) << "EIDOLON_DIAG: QUIC workers started=" << g_quic_workers.size();
 #endif
     }
 }
