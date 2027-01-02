@@ -2677,10 +2677,10 @@ struct EidolonQuicWorker {
     scoped_refptr<base::SingleThreadTaskRunner> runner;
     // Кросс-потоковый WakeUp: когда g_io_thread постит задачу ЭТОМУ воркеру, будим его loop,
     // чтобы задача исполнилась без ожидания 50мс-таймаута RunEventLoopOnce.
-    quic::QuicEventLoop* event_loop = nullptr;       // ставится в Run() ЭТОГО воркера
+    raw_ptr<quic::QuicEventLoop> event_loop = nullptr;       // ставится в Run() ЭТОГО воркера
     // GSO batch-writer: принудительный Flush() сразу после downstream-объекта, иначе пакет
     // копится в GSO-буфере до следующего flush (в простое — раз в ~10с по входящему).
-    quic::QuicGsoBatchWriter* gso_writer = nullptr;  // ставится в Run() ЭТОГО воркера
+    raw_ptr<quic::QuicGsoBatchWriter> gso_writer = nullptr;  // ставится в Run() ЭТОГО воркера
 };
 // Создаётся в eidolon_init (K штук); unique_ptr => указатели на элементы стабильны (карта
 // не растёт после создания), поэтому flow/pump могут хранить EidolonQuicWorker* безопасно.
@@ -2765,7 +2765,7 @@ private:
     base::Lock quic_lock_;
     raw_ptr<EidolonServerStream> quic_stream_;
     scoped_refptr<base::SingleThreadTaskRunner> quic_runner_;
-    EidolonQuicWorker* worker_ = nullptr;  // [multi-worker] воркер, которому будим loop
+    raw_ptr<EidolonQuicWorker> worker_ = nullptr;  // [multi-worker] воркер, которому будим loop
     std::unique_ptr<net::StreamSocket> tcp_socket_;
     scoped_refptr<net::IOBufferWithSize> read_buf_;
     // Буфер исходящих в TCP данных и флаги — только g_io_thread.
@@ -3446,7 +3446,7 @@ private:
     std::atomic<int> feed_inflight_{0};         // cb_port chunks read-but-not-yet-published
     std::atomic<bool> feed_wm_paused_{false};   // mirror of downstream_paused_, readable on g_io_thread
     bool tcp_read_pending_ = false;             // g_io_thread: a cb_port Read is outstanding
-    EidolonQuicWorker* worker_ = nullptr;       // [multi-worker] воркер этого flow'а (захвачен в ctor)
+    raw_ptr<EidolonQuicWorker> worker_ = nullptr;       // [multi-worker] воркер этого flow'а (захвачен в ctor)
 };
 
 // Подписчик восходящего трека "u" на сервере + multi-stream demux-координатор.
@@ -3728,7 +3728,7 @@ private:
     bool cb_connected_ = false;                    // g_io_thread
     bool cb_write_pending_ = false;                // g_io_thread
     std::string cb_write_buf_;                     // g_io_thread
-    EidolonQuicWorker* worker_ = nullptr;          // [multi-worker] воркер этого flow'а (захвачен в ctor)
+    raw_ptr<EidolonQuicWorker> worker_ = nullptr;          // [multi-worker] воркер этого flow'а (захвачен в ctor)
 };
 
 // Подписчик входящего датаграм-трека "ud" на сервере -> датаграм-мост.
@@ -3986,7 +3986,7 @@ private:
     scoped_refptr<net::IOBufferWithSize> read_buf_;          // g_io_thread
     std::string inbuf_;                                      // g_io_thread
     std::atomic<bool> want_connected_{false};
-    EidolonQuicWorker* worker_ = nullptr;  // [multi-worker] воркер, которому принадлежит этот бродкастер
+    raw_ptr<EidolonQuicWorker> worker_ = nullptr;  // [multi-worker] воркер, которому принадлежит этот бродкастер
 };
 
 void EidolonCoverTrackPublisher::AddObjectListener(
@@ -4367,7 +4367,7 @@ private:
     std::unique_ptr<quic::WebTransportOnlyDispatcher> dispatcher_;
     quic::OwnedSocketFd fd_;
     std::unique_ptr<quic::QuicServerIoHarness> io_;
-    EidolonQuicWorker* worker_ = nullptr;  // [multi-worker] воркер, на котором крутится этот listener
+    raw_ptr<EidolonQuicWorker> worker_ = nullptr;  // [multi-worker] воркер, на котором крутится этот listener
 };
 
 #endif // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
