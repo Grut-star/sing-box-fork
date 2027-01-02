@@ -422,11 +422,15 @@ def main():
         r'\1\n'
         r'\n'
         r'  // [EIDOLON] Weaver W1 #4 §9 — JA4 ПЕРВЫМ: считаем отпечаток и пишем вердикт по\n'
-        r'  // connection-id. Хендшейк НЕ прерываем (TLS-alert демаскировал бы порт); гейт —\n'
-        r'  // per-stream в ForwardToGo (deny => туннель-lane не поднимаем, остаётся cover).\n'
+        r'  // СТАБИЛЬНОМУ указателю QuicConnection (F4-fix). Раньше ключом был connection-id,\n'
+        r'  // но он МЕНЯЕТСЯ/пуст между хендшейком и туннель-lane => ключ не совпадал с тем,\n'
+        r'  // что читает ForwardToGo, и гейт НИКОГДА не срабатывал. Указатель идентичен в\n'
+        r'  // обоих местах (тот же QuicConnection). Хендшейк НЕ прерываем (TLS-alert\n'
+        r'  // демаскировал бы порт); гейт — per-stream в ForwardToGo (deny => cover-only).\n'
+        r'  auto* __eid_conn = session()->connection();\n'
         r'  eidolon_ja4_quic_observe(client_hello,\n'
-        r'      reinterpret_cast<const uint8_t*>(session()->connection_id().data()),\n'
-        r'      session()->connection_id().length());'
+        r'      reinterpret_cast<const uint8_t*>(&__eid_conn),\n'
+        r'      sizeof(__eid_conn));'
     )
 
     # 16. PERF (2026-12-30): клиентский RECV-буфер несущей QUIC 1MB -> 8MB. На скачивании

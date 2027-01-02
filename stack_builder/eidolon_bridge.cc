@@ -1429,18 +1429,25 @@ static std::map<std::string, bool> g_ja4_verdict;  // connection-id (raw bytes) 
 
 static void EidolonJA4SetVerdict(const std::string& conn_id, bool allowed) {
     std::lock_guard<std::mutex> lk(g_ja4_verdict_mu);
+    // Ограничение роста: ключ теперь per-connection и ЛИПКИЙ (не стирается при чтении),
+    // поэтому запись живёт, пока соединение активно. Нет хука on-close в этом срезе —
+    // грубый предел: при переполнении чистим карту целиком. Само-исцеляется: каждый
+    // новый хендшейк заново пишет свой вердикт ДО первого чтения стримом. Окно сброса
+    // (in-flight denied-коннект может кратко получить туннель) выбрано в пользу
+    // доступности и ограничено; точечную чистку on-close владелец добавит позже.
+    if (g_ja4_verdict.size() > 16384) g_ja4_verdict.clear();
     g_ja4_verdict[conn_id] = allowed;
 }
 
-// true => соединение ДОЛЖНО быть лишено туннеля (JA4 mismatch). Нет записи (observe не
-// вызывался или allow-set выключен => allowed=true) => false, туннель разрешён.
+// true => соединение ДОЛЖНО быть лишено туннеля (JA4/SNI mismatch). Вердикт ЛИПКИЙ: держится
+// всю жизнь соединения, чтобы КАЖДЫЙ subgroup/stream (multi-stream) был загейчен, а не только
+// первый (раньше erase-on-read пропускал второй и далее flow denied-клиента). Нет записи
+// (observe не вызывался или allow-set выключен => allowed=true) => false, туннель разрешён.
 static bool EidolonJA4ConnDenied(const std::string& conn_id) {
     std::lock_guard<std::mutex> lk(g_ja4_verdict_mu);
     auto it = g_ja4_verdict.find(conn_id);
     if (it == g_ja4_verdict.end()) return false;
-    bool denied = !it->second;
-    g_ja4_verdict.erase(it);  // одноразово
-    return denied;
+    return !it->second;
 }
 
 // -------------------------------------------------------------------------
@@ -2811,9 +2818,14 @@ private:
         // никакого TLS-alert/закрытия соединения, порт НЕ демаскируется. Токен
         // (Go acceptMetaLoop) — резервный второй слой. allow-set выкл => всегда false.
         {
-            const quic::QuicConnectionId& cid = session()->connection_id();
-            if (EidolonJA4ConnDenied(std::string(cid.data(), cid.length()))) {
-                LOG(INFO) << "EIDOLON_DIAG: QUIC JA4 deny -> tunnel lane withheld (cover-only)";
+            // Weaver W1 #4 §9-fix (F4): ключ вердикта — СТАБИЛЬНЫЙ указатель QuicConnection,
+            // идентичный в observe (на хендшейке) и здесь (на туннель-lane). Раньше ключом был
+            // session()->connection_id(), но server connection-id МЕНЯЕТСЯ между хендшейком и
+            // первым стримом (и на раннем EarlySelectCert он ещё не финальный/пустой), поэтому
+            // ключ записи ≠ ключ чтения и гейт JA4/SNI НИКОГДА не срабатывал (decoy был no-op).
+            auto* __eid_conn = session()->connection();
+            if (EidolonJA4ConnDenied(std::string(reinterpret_cast<const char*>(&__eid_conn), sizeof(__eid_conn)))) {
+                LOG(INFO) << "EIDOLON_DIAG: QUIC JA4/SNI deny -> tunnel lane withheld (cover-only)";
                 Reset(quic::QUIC_STREAM_CANCELLED);  // benign per-stream RST (не TLS-alert)
                 return;
             }
