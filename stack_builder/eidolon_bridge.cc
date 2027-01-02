@@ -1497,6 +1497,7 @@ public:
         sg.first = false;
         sg.last_id = id;
         sg.has_object = true;
+        sg.bytes += data.size();        // F1-fix: per-subgroup окно (решает backpressure per-flow)
         bytes_in_window_ += data.size();
         EIDOLON_TRACE_LOG() << "EIDOLON_DIAG: TrackPublisher[" << track_.ToString() << "] AddBytes sg="
                             << subgroup << " id=" << id << " size=" << data.size() << " listeners=" << listeners_.size()
@@ -1520,6 +1521,11 @@ public:
     }
 
     uint64_t BytesInWindow() const { return bytes_in_window_; }
+    // F1-fix: недоставленные байты ОДНОГО subgroup'а — основа per-flow backpressure.
+    uint64_t BytesInSubgroup(uint64_t subgroup) const {
+        auto it = sub_.find(subgroup);
+        return it == sub_.end() ? 0 : it->second.bytes;
+    }
 
     // EIDOLON PERF: adaptive backpressure bound = measured delivery rate × target buffer-time,
     // clamped to [floor, cap]. The rate is an EWMA updated as objects are delivered (GetCachedObject).
@@ -1559,11 +1565,16 @@ public:
             while (!sg.window.empty() && sg.window.begin()->first < sg.highest_pulled) {
                 const uint64_t n = sg.window.begin()->second->metadata().payload_length;
                 bytes_in_window_ -= n;
+                sg.bytes -= n;                           // F1-fix: per-subgroup окно
                 evicted += n;
                 sg.window.erase(sg.window.begin());
             }
             UpdateDeliveryRate(evicted);                 // EIDOLON PERF: feed the adaptive watermark
-            if (on_resumable_ && bytes_in_window_ <= LowWatermark()) on_resumable_();
+            // F1-fix: триггерим resume по ЭТОМУ subgroup'у (а не по агрегату). Один застрявший
+            // subgroup больше НЕ держит в паузе остальные flow'ы — resume будит паузнутые, каждый
+            // re-паузится по своему окну. Для одно-streamового пути (только sg 0) поведение то же
+            // (sg.bytes == bytes_in_window_), т.е. дефолт байт-в-байт не меняется.
+            if (on_resumable_ && sg.bytes <= LowWatermark()) on_resumable_();
         }
         return it->second->ToPublishedObject(offset);
     }
@@ -1691,6 +1702,8 @@ private:
         bool has_object = false;       // был ли хоть один объект (FIN только тогда)
         bool first = true;             // следующий объект = first_object_in_subgroup
         bool closed = false;
+        uint64_t bytes = 0;            // F1-fix: недоставленные байты ЭТОГО subgroup'а (per-flow
+        // backpressure — независимый от других subgroup'ов).
     };
     mutable std::map<uint64_t /*subgroup*/, PerSubgroup> sub_;
     uint64_t next_object_id_ = 0;                         // уникален в group 0 по ВСЕМ subgroup'ам
@@ -1890,8 +1903,8 @@ void EidolonSession::PublishUpstreamBytes(std::string_view data) {
         moqt_local_pub_raw_->AddBytes(data);
     }
 #if BUILDFLAG(IS_POSIX)
-    if (moqt_local_pub_raw_->BytesInWindow() > moqt_local_pub_raw_->HighWatermark()) {
-        fd_read_controller_.reset();   // backpressure: пауза чтения FD
+    if (moqt_local_pub_raw_->BytesInSubgroup(0) > moqt_local_pub_raw_->HighWatermark()) {
+        fd_read_controller_.reset();   // backpressure: пауза чтения FD (по окну subgroup 0)
         moqt_upstream_paused_ = true;
     }
 #endif
@@ -1914,7 +1927,7 @@ moqt_local_pub_raw_->AddBytes(subgroup, data);
 moqt_local_pub_raw_->AddBytes(subgroup, data);
 }
 #if BUILDFLAG(IS_POSIX)
-if (moqt_local_pub_raw_->BytesInWindow() > moqt_local_pub_raw_->HighWatermark()) {
+if (moqt_local_pub_raw_->BytesInSubgroup(subgroup) > moqt_local_pub_raw_->HighWatermark()) {
         auto it = flows_.find(subgroup);
         if (it != flows_.end() && it->second->read_ctl) {
             it->second->read_ctl.reset();       // backpressure: пауза чтения ЭТОГО flow-FD
@@ -3332,7 +3345,7 @@ private:
                     // Backpressure: окно "d" переполнено (медленный клиент) — пауза; ResumeDownstream
                     // возобновит после слива ниже low-watermark. Иначе освободили слот конвейера —
                     // будим g_io_thread дочитать (держим конвейер полным).
-                    if (self->down_pub_ && self->down_pub_->BytesInWindow() > self->down_pub_->HighWatermark()) {
+                    if (self->down_pub_ && self->down_pub_->BytesInSubgroup(self->subgroup_) > self->down_pub_->HighWatermark()) {
                         if (!self->downstream_paused_) {  // idempotent across pipelined chunks
                             self->downstream_paused_ = true;
                             self->feed_wm_paused_.store(true);
@@ -4684,6 +4697,53 @@ bool EidolonJA4Allowed(const std::string& fp) {
     return false;
 }
 
+// --- F2: SNI-скрин на QUIC-линии (cert-independent) ---
+// g_sni_allow — набор ОЖИДАЕМЫХ SNI (server_names из конфига). Пусто => выключено. Проверяется
+// по ЗНАЧЕНИЮ SNI из ClientHello, без участия TLS-сертификата — поэтому работает и на
+// промежуточных узлах, у которых сертификата домена на диске НЕТ (они лишь экранируют SNI).
+// Как и JA4: несовпадение => redirect-to-cover (тот же g_ja4_verdict, БЕЗ TLS-alert).
+std::mutex g_sni_mu;
+std::vector<std::string> g_sni_allow;
+
+bool EidolonSNIAllowed(const std::string& sni) {
+    std::lock_guard<std::mutex> lk(g_sni_mu);
+    if (g_sni_allow.empty()) return true;  // выключено
+    for (const auto& a : g_sni_allow) if (a == sni) return true;
+    return false;
+}
+
+// Значение host_name из server_name-расширения (RFC 6066): [list_len:2]{[type:1][name_len:2]name}.
+// Берём первую host_name(type==0) запись. "" если расширения/host_name нет. Тот же сырой разбор,
+// что в EidolonJA4Compute (без новых BoringSSL-API).
+std::string EidolonJA4ExtractSNIValue(const uint8_t* d, size_t len) {
+    if (len < 5) return std::string();             // 2(list) + 1(type) + 2(name_len)
+    size_t list_len = EidolonJA4BE16(d);
+    if (2 + list_len > len) return std::string();
+    size_t pos = 2;
+    if (pos + 3 > len) return std::string();
+    uint8_t name_type = d[pos]; pos += 1;
+    size_t name_len = EidolonJA4BE16(d + pos); pos += 2;
+    if (name_type != 0) return std::string();      // не host_name
+    if (pos + name_len > len) return std::string();
+    return std::string(reinterpret_cast<const char*>(d + pos), name_len);
+}
+
+// SNI из ClientHello: идём по расширениям [type:2][len:2][data] до server_name (0x0000).
+std::string EidolonExtractSNIFromHello(const SSL_CLIENT_HELLO* ch) {
+    const uint8_t* e = ch->extensions;
+    size_t end = ch->extensions_len, pos = 0;
+    while (pos + 4 <= end) {
+        uint16_t etype = EidolonJA4BE16(e + pos);
+        size_t elen = EidolonJA4BE16(e + pos + 2);
+        pos += 4;
+        if (pos + elen > end) break;
+        const uint8_t* edata = e + pos;
+        pos += elen;
+        if (etype == 0x0000) return EidolonJA4ExtractSNIValue(edata, elen);
+    }
+    return std::string();
+}
+
 // Процессный серверный SSL_CTX для SSL_parse_client_hello (нужен лишь для TLS-vs-DTLS).
 // Создаётся один раз, живёт до конца процесса. Потокобезопасная статическая инициализация.
 SSL_CTX* EidolonJA4ServerCtx() {
@@ -4707,6 +4767,21 @@ EIDOLON_EXPORT void eidolon_ja4_configure(const char* const* allow, size_t n) {
         }
     }
     LOG(INFO) << "EIDOLON_DIAG: JA4 configure allow_count=" << g_ja4_allow.size();
+}
+
+// eidolon_sni_configure — F2: set-once ДО listen. Ожидаемые SNI (server_names). n==0/nullptr =>
+// выключено (SNI не проверяется). Экранирует по значению из ClientHello, без сертификата.
+EIDOLON_EXPORT void eidolon_sni_configure(const char* const* allow, size_t n) {
+    std::lock_guard<std::mutex> lk(g_sni_mu);
+    g_sni_allow.clear();
+    if (allow != nullptr) {
+        for (size_t i = 0; i < n; i++) {
+            if (allow[i] != nullptr && allow[i][0] != '\0') {
+                g_sni_allow.emplace_back(allow[i]);
+            }
+        }
+    }
+    LOG(INFO) << "EIDOLON_DIAG: SNI configure allow_count=" << g_sni_allow.size();
 }
 
 // eidolon_ja4_compute — JA4 сырого ClientHello (hello начинается с legacy_version, т.е.
@@ -4747,8 +4822,13 @@ extern "C" void eidolon_ja4_quic_observe(const SSL_CLIENT_HELLO* ch,
                                          const uint8_t* conn_id, size_t conn_id_len) {
     if (ch == nullptr) return;
     std::string fp = EidolonJA4Compute(ch, 'q');
-    bool allowed = EidolonJA4Allowed(fp);
-    LOG(INFO) << "EIDOLON_DIAG: QUIC JA4=" << fp << " allowed=" << allowed;
+    bool ja4_ok = EidolonJA4Allowed(fp);
+    // F2: дополнительный SNI-скрин по ЗНАЧЕНИЮ (cert-independent). Допуск = JA4 И SNI.
+    std::string sni = EidolonExtractSNIFromHello(ch);
+    bool sni_ok = EidolonSNIAllowed(sni);
+    bool allowed = ja4_ok && sni_ok;
+    LOG(INFO) << "EIDOLON_DIAG: QUIC JA4=" << fp << " ja4_ok=" << ja4_ok
+              << " sni=" << sni << " sni_ok=" << sni_ok << " allowed=" << allowed;
     if (conn_id != nullptr && conn_id_len > 0) {
         EidolonJA4SetVerdict(std::string(reinterpret_cast<const char*>(conn_id), conn_id_len), allowed);
     }

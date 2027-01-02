@@ -209,6 +209,25 @@ func ConfigureJA4(allow []string) {
 	}
 }
 
+// ConfigureSNI передаёт нативному стеку ожидаемые SNI (server_names) для QUIC-линии (F2) ДО
+// listen. Пустой набор => выключено (SNI не проверяется). Экранирование по значению SNI из
+// ClientHello — без участия сертификата, поэтому работает и на промежуточных узлах без
+// сертификата домена. Строки копируются внутрь нативки; C-буфер освобождаем сразу.
+func ConfigureSNI(allow []string) {
+	if len(allow) == 0 {
+		C.eidolon_sni_configure(nil, 0)
+		return
+	}
+	cArr := make([]*C.char, len(allow))
+	for i, s := range allow {
+		cArr[i] = C.CString(s)
+	}
+	C.eidolon_sni_configure((**C.char)(unsafe.Pointer(&cArr[0])), C.size_t(len(allow)))
+	for _, p := range cArr {
+		C.free(unsafe.Pointer(p))
+	}
+}
+
 // ComputeJA4 считает JA4-отпечаток сырого ClientHello через нативный BoringSSL-парсер
 // (авторитетный, тот же, что на QUIC-линии). helloBody начинается с legacy_version
 // (record+handshake заголовки сняты). transport — 't' или 'q'. ok=false при ошибке разбора

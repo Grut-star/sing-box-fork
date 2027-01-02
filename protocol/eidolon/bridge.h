@@ -96,6 +96,7 @@ EIDOLON_EXPORT void eidolon_cover_configure(uint16_t cover_cb_port, const char* 
 // (санкционированные стеки); n==0 => выключено (всех пускаем). Копируется внутрь нативки,
 // Go-буфер после вызова свободен. Вызывать ДО eidolon_listen_quic/moqt (как cover_configure).
 EIDOLON_EXPORT void eidolon_ja4_configure(const char* const* allow, size_t n);
+EIDOLON_EXPORT void eidolon_sni_configure(const char* const* allow, size_t n);
 
 // Считает JA4 сырого ClientHello через BoringSSL (авторитетный парсер). hello начинается с
 // legacy_version (record+handshake заголовки уже сняты), как требует SSL_parse_client_hello.
